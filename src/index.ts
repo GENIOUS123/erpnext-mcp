@@ -7,7 +7,7 @@ import { z } from "zod";
 import { FIELDS, assertFields, fieldsFor, validateFilters, type Filter } from "./policy";
 import { planQuery, assertProfile, type TableProfile, MAX_ROWS } from "./query-guard";
 
-const BUILD_ID = "read-any-permitted-20261114-3";
+const BUILD_ID = "read-any-permitted-20261207-1";
 const REGISTERED_TOOL_NAMES = ["erp_connection_status","erp_capabilities","erp_prepare_read_query","erp_run_read_query","erp_universal_read","erp_universal_diagnostics","erp_table_profile","erp_query_plan","erp_list_records"] as const;
 
 interface Env {
@@ -321,6 +321,14 @@ function createServer(env:Env):McpServer{
     }
     return filters;
   }
+  function validateCountWindow(filters:Filter[],offset:number):void{
+    if(offset!==0)throw new Error("Count requires zero offset");
+    const lo=filters.find(f=>f[0]==="creation"&&f[1]===">=");
+    const hi=filters.find(f=>f[0]==="creation"&&f[1]==="<");
+    if(typeof lo?.[2]!=="string"||typeof hi?.[2]!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(lo[2])||!/^\d{4}-\d{2}-\d{2}$/.test(hi[2]))throw new Error("Count requires creation >= YYYY-MM-DD and creation < YYYY-MM-DD");
+    const start=Date.parse(lo[2]+"T00:00:00Z"),end=Date.parse(hi[2]+"T00:00:00Z");
+    if(!Number.isFinite(start)||!Number.isFinite(end)||end<=start||end-start>31*86400000||new Date(start).toISOString().slice(0,10)!==lo[2]||new Date(end).toISOString().slice(0,10)!==hi[2])throw new Error("Count date window must be 1-31 days");
+  }
   function safeGenericFieldName(field:string):boolean{
     return /^[A-Za-z_][A-Za-z0-9_]{0,79}$/.test(field)&&
       !/(?:password|passwd|api_key|api_secret|secret|token|private_key|client_secret|session_id|authorization|credential|otp|recovery_code)/i.test(field);
@@ -502,11 +510,14 @@ function createServer(env:Env):McpServer{
       }
       if(doctype.startsWith("schema:"))return output(await universalSchemaProbe(doctype.slice(7),false));
       if(doctype.startsWith("diagnose:"))return output(await universalSchemaProbe(doctype.slice(9),true));
-      return output(await getProfile(env,doctype));
+      const name=safeDocTypeName(doctype);
+      if(Object.prototype.hasOwnProperty.call(FIELDS,name))return output(await getProfile(env,name));
+      const schema=await genericDocTypeSchema(name,false);
+      return output({...schema,read_only:true,approximate_rows:null,indexes:null,note:"Permission-aware schema is available; live index/table-size metadata is not available from the legacy allowlisted endpoint."});
     }catch(e){return rejected(e);}
   });
   server.registerTool("erp_query_plan",{
-    description:"Read-only query preflight for any ERP-permitted DocType using REST; schema:<DocType> for metadata. For compatibility use doctype __UNIVERSAL__ and fields[0] containing a JSON universal query object; does not execute, requires explicit approval before erp_list_records.",
+    description:"Read-only query preflight for any ERP-permitted DocType using REST; fields=[__count__] plans a bounded count (creation >= and <, max 31 days); schema:<DocType> for metadata. For compatibility use doctype __UNIVERSAL__ and fields[0] containing a JSON universal query object; does not execute, requires explicit approval before erp_list_records.",
     inputSchema:z.object({
       doctype:z.string().min(1).max(80),
       fields:z.array(z.string()).min(1).max(16),
@@ -525,8 +536,10 @@ function createServer(env:Env):McpServer{
       }
       if(doctype!=="__UNIVERSAL__"){
         const name=safeDocTypeName(doctype);
-        const selected=safeGenericFields(fields);
+        const countOnly=fields.length===1&&fields[0]==="__count__";
+        const selected=countOnly?["__count__"]:safeGenericFields(fields);
         const predicates=safeGenericFilters(filters as Filter[]);
+        if(countOnly)validateCountWindow(predicates,limit_start);
         if(limit_page_length>50||limit_start>1000)throw new Error("Pagination exceeds bounds");
         return output({query_ready:true,source:"ERPNext permission-aware REST API",
           read_only:true,doctype:name,fields:selected,filters:predicates,
@@ -541,7 +554,7 @@ function createServer(env:Env):McpServer{
     }catch(e){return rejected(e);}
   });
   server.registerTool("erp_list_records",{
-    description:"Read-only record retrieval for any ERP-permitted DocType through ERPNext permission-aware REST API. Compatibility: doctype __UNIVERSAL__, fields=[JSON query object], allows validated joined SELECT through universal API; ask explicit user approval before executing live data.",
+    description:"Read-only record retrieval for any ERP-permitted DocType through ERPNext permission-aware REST API. Use fields=[__count__] for an aggregate count in a 1-31 day creation window; requires explicit user approval for live queries. Compatibility: doctype __UNIVERSAL__, fields=[JSON query object], allows validated joined SELECT through universal API; ask explicit user approval before executing live data.",
     inputSchema:z.object({
       doctype:z.string().min(1).max(80),
       fields:z.array(z.string()).min(1).max(16),
@@ -562,8 +575,19 @@ function createServer(env:Env):McpServer{
       }
       if(doctype!=="__UNIVERSAL__"){
         const name=safeDocTypeName(doctype);
-        const selected=safeGenericFields(fields);
+        const countOnly=fields.length===1&&fields[0]==="__count__";
+        const selected=countOnly?["count(name) as total"]:safeGenericFields(fields);
         const predicates=safeGenericFilters(filters as Filter[]);
+        if(countOnly){
+          validateCountWindow(predicates,limit_start);
+          const counted=await erpGet(env,"/api/resource/"+encodeURIComponent(name),{
+            fields:JSON.stringify(selected),filters:JSON.stringify(predicates),
+            limit_start:"0",limit_page_length:"1",order_by:""
+          });
+          const value=counted?.data?.[0]?.total;
+          if(value===undefined||value===null||!Number.isSafeInteger(Number(value))||Number(value)<0)throw new Error("ERP did not return a valid count");
+          return output({read_only:true,permission_enforced_by:"ERPNext",doctype:name,total:Number(value),source:"permission_aware_rest_count",filters:predicates});
+        }
         const result=await erpGet(env,"/api/resource/"+encodeURIComponent(name),{
           fields:JSON.stringify(selected),filters:JSON.stringify(predicates),
           limit_start:String(limit_start),limit_page_length:String(limit_page_length),order_by
