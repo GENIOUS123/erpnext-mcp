@@ -35,14 +35,22 @@ a development/review requirement, not a runtime change or grant of data access.
 - Use existing approved metrics/reports when their semantics match exactly.
   Prefer one permission-aware aggregate request to many lookup calls.
 - Use `erp_describe_doctype` to verify date, sum, group and filter fields.
-  Managed V4 already defines `erp_count_records` and `erp_aggregate_records`
-  (COUNT/SUM, one approved dimension, date ranges of 1–31 days, at most 100
-  groups). Confirm the deployed build/tool list and validate on live ERPNext
+  Managed V5 defines `erp_count_records` and `erp_aggregate_records`
+  (COUNT/SUM, one approved dimension, date ranges up to three calendar years,
+  at most 500 summary groups). For >31 days require an eligible date-index
+  prefix; otherwise use sequential disjoint windows of at most 31 days. Confirm the deployed build/tool list and validate on live ERPNext
   v14 with the intended user; do not claim it works from mocked tests alone.
-- For larger windows, use a reviewed bounded report or disjoint date windows
+- For unindexed or unavailable-index windows, use sequential disjoint windows
+  of at most 31 days, preferably smaller if the query is expensive. Keep the
+  overall requested scope within three calendar years and combined group
+  count at most 500. Stop on ERP permission denial or repeated timeout;
+  report missing chunks and never claim a partial total is complete. Use a
+  reviewed bounded report or disjoint date windows
   for additive metrics ONLY (sum/count of disjoint facts). Never add distinct
   patient counts, ratios, averages, or overlapping cohorts across windows.
   Compute numerator/denominator or distinct counts at the correct full scope.
+  Never download raw rows for aggregation; individual record limits remain
+  unchanged. All-time summaries are no longer supported.
 - For child tables, cross-DocType attribution and complex metrics use a
   dedicated, versioned, fixed-purpose ERP endpoint/report, not arbitrary SQL,
   arbitrary report execution, raw data export or agent-defined joins.

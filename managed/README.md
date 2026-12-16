@@ -155,9 +155,50 @@ This is data minimization and defense in depth, not a formal guarantee of anonym
 
 For every future managed console/API/report script, follow AGENTS.md. Do not export or print prohibited personal fields or use permission-bypassing query methods.
 
-Inherited users can use erp_count_records for a permission-aware total without fetching personal values: explicitly request all_time=true for an unfiltered total, or a 1–31 day creation window with safe equality filters. The backend uses count(name) internally and returns only the number and scope. Only one count can run at once globally; the 8-second upstream timeout is not a database cancellation guarantee. Generic reports, joins, and SUM/GROUP BY are still not exposed. Future reviewed internal calculations can use protected identifiers without returning them to agents.
+Inherited users can use erp_count_records for a permission-aware total without fetching personal values: provide a bounded, metadata-approved date range with safe equality filters (see V5 below; all_time is no longer supported). The backend uses count(name) internally and returns only the number and scope. Only one count can run at once globally; the 8-second upstream timeout is not a database cancellation guarantee. Generic report execution and joins are still not exposed; approved SUM/GROUP BY are available through the managed aggregate tool. Future reviewed internal calculations can use protected identifiers without returning them to agents.
 
 Patient name, Patient primary key, patient ID, MRD ID/number, MRN and UHID are specifically permitted when ERP permissions allow. Numeric patient IDs may resemble other numbers, so correctly classifying the source field is essential. Contact, government and financial identifiers remain excluded even for patient records. Other identity primary keys remain masked; opaque cursors are still available. Patient identity data is identifiable, not anonymized.
 
 ## Managed analytics V4
 List reads accept optional date_field, date_from and date_to_exclusive with a metadata-verified Date/Datetime field (default creation), bounded to 1–31 days. erp_describe_doctype advertises date_fields, sum_fields and group_fields. erp_count_records returns permitted counts; erp_aggregate_records uses Frappe client.get_list with fixed COUNT/SUM and reviewed numeric/dimension fields, 1–31 day range, at most 100 groups, one aggregate globally. No user SQL, arbitrary grouping, patient identity groups, child tables or report execution. No raw next_after_name is returned; pass next_cursor as cursor with the same date/filter scope. Metadata timeout is 15 seconds while record/aggregate timeouts remain 8 seconds; HTTP timeout does not guarantee database cancellation. Live ERP v14 aggregate compatibility requires validation.
+
+
+## Managed analytics V5 — summary limits and chunk fallback
+
+Build: `managed-key-v5-summary-3y`. Individual records remain at a maximum
+100 per page (25 default), 31-day optional date window, opaque cursors,
+existing 150 KB cap and mandatory privacy/ERP permission policy.
+
+For inherited-ERP accounts:
+- `erp_count_records` and `erp_aggregate_records` compute COUNT and SUM
+  on the ERP server with an approved date field, inclusive start/exclusive
+  end, and a maximum of three calendar years. All-time counts are no longer
+  supported; this also bounds previously unfiltered summary requests.
+- Optionally group COUNT/SUM by a metadata-approved business dimension
+  (including business_unit and invoice_for where available). A grouped
+  summary requests 501 groups upstream to detect overflow, returns at most
+  500, and fails closed instead of truncating. No raw records are returned.
+- Requests longer than 31 days require the current user's metadata-only
+  `erp_mcp_table_profile` API and a usable date-index prefix (earlier
+  index columns must have equality filters). This does not prove optimizer
+  choice or guarantee database cancellation; request timeout remains 8s.
+- If the index is missing or the profile cannot be obtained, split into
+  disjoint date windows <=31 days, preferably monthly or smaller as needed,
+  run sequentially, and combine complete additive COUNT/SUM by group in the
+  agent. Unindexed chunks can still scan a large table; stop on timeout or
+  ERP denial, do not hammer the server. Never fetch raw pages to compensate.
+  Keep the overall requested span <=3 years, final summary <=500 groups,
+  report all failed/missing chunks; do not claim a complete total unless
+  all chunks succeeded. Do not add distinct populations, ratios or averages.
+  Limits are enforced per call; the agent must enforce combined scope.
+- Use Clinical Procedure booking_date for booked records or end_date with
+  verified completed/submitted criteria where appropriate; validate the
+  canonical surgery definition. Sales Invoice posting_date and submitted
+  docstatus=1 with base_grand_total are a starting point for invoice revenue
+  (check returns, currency, invoice_for, attribution, and approved report
+  definition). For cross-DocType MIS or line items, a separate reviewed
+  permission-aware report endpoint is still required.
+- The live index profile was reviewed for Clinical Procedure (booking_date,
+  docstatus/end_date) and Sales Invoice (posting_date, docstatus/posting_date).
+  Mocked regression tests validate the request and response paths; live
+  aggregate results need validation with the intended managed ERP account.
