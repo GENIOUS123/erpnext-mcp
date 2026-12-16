@@ -202,3 +202,60 @@ For inherited-ERP accounts:
   docstatus/end_date) and Sales Invoice (posting_date, docstatus/posting_date).
   Mocked regression tests validate the request and response paths; live
   aggregate results need validation with the intended managed ERP account.
+
+## V6 automatic managed query policy
+
+The new preferred Claude analytics tool is `erp_managed_universal_read`.
+It automatically builds a fresh permission-aware plan before every execution.
+`erp_managed_query_plan` is an optional metadata/index-only preview; no preview
+token is trusted and no separate planning call is required to enforce policy.
+`erp_describe_doctype` now includes `business_links` (only reviewed, metadata-
+confirmed business-master links). The previous seven tools and account keys
+are retained; managed connector discovery should now return nine tools.
+
+The V6 strategy is an ERP-side COUNT/SUM, optionally first grouped by an
+approved source Link field, followed by permission-aware primary-key lookups
+through up to two many-to-one business links. It never calls the personal
+universal Server Script or passes SQL/Python to ERP. It uses the authenticated
+ERP user's own existing GET-only Frappe APIs for every source and target.
+Missing/inaccessible linked rows, protected group values, duplicates, excessive
+groups and a silently capped aggregate fail closed rather than returning a
+partial summary. It is not an arbitrary join engine, does not support child
+tables, target filters or report execution, and does not implement official
+MIS-specific definitions. Multi-call results are not a transactional snapshot.
+
+Policy: up to three calendar years on an eligible date index, unindexed
+windows at most 31 days only if the table profile estimates at most 100,000
+rows, at most 500 intermediate and final groups, batch lookups of at most 20
+business keys, and a 25-second Worker planning/execution budget checked between
+requests. The table profile is mandatory and checks index eligibility rather
+than actual EXPLAIN; ERP timeout/cancellation is not guaranteed. The global
+aggregate lock, per-user rate limit, account revision checks, and privacy
+projection still apply. Existing V5 tools retain their original limits.
+
+Acceptance examples (verify metadata for the actual ERP schema):
+
+```json
+{"doctype":"Clinical Procedure","metric":"count","group_by":"business_unit","date_field":"end_date","date_from":"2026-12-01","date_to_exclusive":"2026-12-16","equals":[["docstatus",1]],"joins":[]}
+```
+
+```json
+{"doctype":"Sales Invoice","metric":"sum","sum_field":"grand_total","group_by":"territory","date_field":"posting_date","date_from":"2026-12-01","date_to_exclusive":"2026-12-16","equals":[["docstatus",1]],"joins":[]}
+```
+
+If the invoice does not have a direct territory group and metadata confirms
+Sales Invoice.business_unit links to Business Unit and Business Unit.territory
+is an approved group, use `"joins":[{"link_field":"business_unit","doctype":"Business Unit"}]`
+with the same source metric, dates and filters. This computes a group using
+the current Business Unit master, not necessarily historical invoice territory.
+Reconcile the definition and results against the official report with the same
+user scope before management use. If a genuine report needs child tables,
+historical dimensions, or different business rules, implement a separately
+reviewed permission-aware endpoint rather than broadening the generic tool.
+
+Deploy only `npx wrangler deploy --config managed/wrangler.jsonc`. Verify
+`/managed/health` reports `managed-key-v6-query-policy`, then authenticated
+`tools/list` returns nine tools. Refresh Claude's connector tool discovery if
+needed; retain the existing managed URL and key. Ask Claude to use
+`erp_managed_universal_read` for analytics and explicitly report policy blocks,
+never switch to browser/row pagination to bypass checks.
