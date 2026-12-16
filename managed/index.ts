@@ -2,16 +2,27 @@ import {McpServer,createMcpHandler} from "@modelcontextprotocol/server";
 import {z} from "zod";
 import {catalog,validatePolicy,plan,type Policy} from "./policy";
 import {adminIdentity,digest,equal,parseKey,randomHex,seal,open} from "./security";
-import {adminPage} from "./ui";
+import {adminPage,loginPage} from "./ui";
 interface Env {
  MANAGED_STORE:DurableObjectNamespace; ERP_ORIGIN:string; MANAGED_ENCRYPTION_KEY:string;
  ADMIN_ACCESS_ISSUER:string; ADMIN_ACCESS_AUDIENCE:string; ADMIN_EMAIL:string;
  MANAGED_PUBLIC_ORIGIN:string;
+ MANAGED_ADMIN_AUTH_MODE?:string; MANAGED_ADMIN_USERNAME?:string; MANAGED_ADMIN_PASSWORD?:string;
 }
 type Cred={key:string;secret:string};
 type Account={id:string;name:string;erpUser:string;claudeEmail:string;encrypted:string;policy:Policy;active:boolean;hash:string;expires:number;revision:number;lastUsed?:number};
 const json=(data:unknown,status=200)=>Response.json(data,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
 const deny=()=>json({error:"Unauthorized or inactive key"},401);
+const SESSION_COOKIE="__Secure-erc-managed-admin";
+const SESSION_SECONDS=8*60*60;
+const loginEnabled=(env:Env)=>env.MANAGED_ADMIN_AUTH_MODE==="password"&&
+  typeof env.MANAGED_ADMIN_USERNAME==="string"&&env.MANAGED_ADMIN_USERNAME.length>=1&&env.MANAGED_ADMIN_USERNAME.length<=120&&
+  typeof env.MANAGED_ADMIN_PASSWORD==="string"&&env.MANAGED_ADMIN_PASSWORD.length>=16&&env.MANAGED_ADMIN_PASSWORD.length<=512;
+const sessionCookie=(token:string,maxAge=SESSION_SECONDS)=>SESSION_COOKIE+"="+token+"; Path=/managed/admin; Max-Age="+maxAge+"; Secure; HttpOnly; SameSite=Strict";
+const sessionToken=(req:Request)=>{const match=(req.headers.get("Cookie")||"").split(";").map(s=>s.trim()).filter(s=>s.startsWith(SESSION_COOKIE+"="));const v=match.length===1?match[0].slice(SESSION_COOKIE.length+1):"";return /^[a-f0-9]{64}$/.test(v)?v:"";};
+const sessionProof=(env:Env,token:string)=>digest(JSON.stringify([token,env.MANAGED_ADMIN_USERNAME,env.MANAGED_ADMIN_PASSWORD]));
+const adminHtml=(html:string,status=200)=>new Response(html,{status,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'self';frame-ancestors 'none';base-uri 'none';form-action 'self'","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"}});
+const adminRedirect=(location:string,cookie?:string)=>new Response(null,{status:303,headers:{Location:location,"Cache-Control":"no-store",...(cookie?{"Set-Cookie":cookie}:{})}});
 const accountView=({encrypted,hash,...visible}:Account)=>visible;
 const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
 const registration=z.object({name:z.string().trim().min(1).max(120),erpUser:z.string().email().max(254),claudeEmail:z.string().email().max(254),credentials:credential,policy:z.unknown(),days:z.number().int().min(1).max(365)}).strict();
@@ -47,6 +58,32 @@ export class ManagedStore {
  async fetch(req:Request):Promise<Response>{
    const path=new URL(req.url).pathname;
    try{
+    if(path==="/admin/session/login"){
+      if(!loginEnabled(this.env))return deny();
+      const v=z.object({username:z.string().max(120),password:z.string().max(512)}).strict().parse(await req.json());
+      const admitted=await this.state.storage.transaction(async tx=>{
+        const minute=Math.floor(Date.now()/300000);const rate=await tx.get<{minute:number;n:number}>("admin:login-rate");const n=rate?.minute===minute?rate.n:0;
+        if(n>=10)return false;await tx.put("admin:login-rate",{minute,n:n+1});return true;
+      });
+      if(!admitted)return json({error:"Too many attempts"},429);
+      const actual=await digest(JSON.stringify([v.username,v.password]));const expected=await digest(JSON.stringify([this.env.MANAGED_ADMIN_USERNAME,this.env.MANAGED_ADMIN_PASSWORD]));
+      if(!equal(actual,expected)){await this.audit("admin_login_denied","admin");return deny();}
+      const token=randomHex(32);
+      await this.state.storage.put("admin:session",{proof:await sessionProof(this.env,token),expires:Date.now()+SESSION_SECONDS*1000});
+      await this.audit("admin_login","admin");return json({token});
+    }
+    if(path==="/admin/session/check"||path==="/admin/session/logout"){
+      if(!loginEnabled(this.env))return deny();
+      const v=z.object({token:z.string().regex(/^[a-f0-9]{64}$/)}).strict().parse(await req.json());
+      const s=await this.state.storage.get<{proof:string;expires:number}>("admin:session");
+      const proof=await sessionProof(this.env,v.token);
+      if(!s||s.expires<=Date.now()||!equal(s.proof,proof))return deny();
+      if(path.endsWith("/logout")){
+        await this.state.storage.transaction(async tx=>{const current=await tx.get<{proof:string}>("admin:session");if(current?.proof===proof)await tx.delete("admin:session");});
+        await this.audit("admin_logout","admin");
+      }
+      return json({ok:true});
+    }
     if(path==="/admin/list"){const entries=await this.state.storage.list<Account>({prefix:"u:",limit:200});return json({users:[...entries.values()].map(accountView),disabled:!!await this.state.storage.get("disabled"),catalog});}
     if(path==="/admin/audit"){const entries=await this.state.storage.list({prefix:"a:",reverse:true,limit:100});return json([...entries.values()]);}
     if(path==="/admin/disable"){const v=z.object({disabled:z.boolean()}).strict().parse(await req.json());await this.state.storage.put("disabled",v.disabled);await this.audit(v.disabled?"shutdown":"resume","all");return json({ok:true});}
@@ -108,9 +145,33 @@ export default {
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
    if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1",read_only:true,tools:TOOLS});
+   // Root applies only to this separately deployed managed Worker.
+   if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
-     if(!await adminIdentity(req,env.ADMIN_ACCESS_ISSUER,env.ADMIN_ACCESS_AUDIENCE,env.ADMIN_EMAIL))return deny();
-     if(path==="/managed/admin"&&req.method==="GET")return new Response(adminPage,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'self';frame-ancestors 'none';base-uri 'none';form-action 'none'","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"}});
+     const mode=env.MANAGED_ADMIN_AUTH_MODE||"access";
+     if(mode==="password"){
+       if(!loginEnabled(env))return json({error:"Administrator login is not configured"},503);
+       if(path==="/managed/admin/login"&&req.method==="GET")return adminHtml(loginPage());
+       if(path==="/managed/admin/login"&&req.method==="POST"){
+         if(req.headers.get("Origin")!==url.origin||!req.headers.get("Content-Type")?.startsWith("application/x-www-form-urlencoded"))return deny();
+         const raw=await req.text();if(raw.length>4096)return json({error:"Request too large"},413);
+         const form=new URLSearchParams(raw);
+         const result=await internal("/admin/session/login","POST",{username:form.get("username")||"",password:form.get("password")||""});
+         if(!result.ok)return adminHtml(loginPage(result.status===429?"Too many login attempts. Try again in five minutes.":"Invalid username or password."),result.status===429?429:401);
+         const {token}=await result.json() as {token:string};
+         if(!/^[a-f0-9]{64}$/.test(token))return deny();
+         return adminRedirect("/managed/admin",sessionCookie(token));
+       }
+       const token=sessionToken(req);
+       if(path==="/managed/admin/logout"&&req.method==="POST"){
+         if(req.headers.get("Origin")!==url.origin)return deny();
+         if(token)await internal("/admin/session/logout","POST",{token});
+         return adminRedirect("/managed/admin/login",sessionCookie("",0));
+       }
+       const auth=token?await internal("/admin/session/check","POST",{token}):null;
+       if(!auth?.ok)return path==="/managed/admin"&&req.method==="GET"?adminRedirect("/managed/admin/login"):deny();
+     }else if(mode!=="access"||!await adminIdentity(req,env.ADMIN_ACCESS_ISSUER,env.ADMIN_ACCESS_AUDIENCE,env.ADMIN_EMAIL))return deny();
+     if(path==="/managed/admin"&&req.method==="GET")return adminHtml(adminPage.replace("<!--ADMIN_LOGOUT-->",mode==="password"?'<form action="/managed/admin/logout" method="post"><button type="submit">Sign out</button></form>':""));
      const sub=path.slice("/managed".length);
      if(req.method==="GET"&&["/admin/list","/admin/audit"].includes(sub))return internal(sub);
      if(req.method==="POST"&&["/admin/create","/admin/change","/admin/disable"].includes(sub)&&req.headers.get("Origin")===url.origin&&req.headers.get("Content-Type")?.startsWith("application/json")){
