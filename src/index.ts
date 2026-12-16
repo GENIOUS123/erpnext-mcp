@@ -7,7 +7,7 @@ import { z } from "zod";
 import { FIELDS, assertFields, fieldsFor, validateFilters, type Filter } from "./policy";
 import { planQuery, assertProfile, type TableProfile, MAX_ROWS } from "./query-guard";
 
-const BUILD_ID = "read-any-permitted-20261207-1";
+const BUILD_ID = "multi-client-oauth-20261216-1";
 const REGISTERED_TOOL_NAMES = ["erp_connection_status","erp_capabilities","erp_prepare_read_query","erp_run_read_query","erp_universal_read","erp_universal_diagnostics","erp_table_profile","erp_query_plan","erp_list_records"] as const;
 
 interface Env {
@@ -103,7 +103,7 @@ function createServer(env:Env):McpServer{
   // OAuthProvider validates tokens, while GitHubHandler only issues them to the approved account.
   // Never expose ERP tools to a missing or unrelated OAuth identity.
   const auth = getMcpAuthContext();
-  const props = auth?.props as { githubId?: string } | undefined;
+  const props = auth?.props as { githubId?: string; oauthClientId?: string } | undefined;
   const allowedGithubId = String(env.GITHUB_ALLOWED_USER_ID || "").trim();
   if (!allowedGithubId || !props || props.githubId !== allowedGithubId) {
     throw new Error("Unauthorized GitHub account");
@@ -115,6 +115,8 @@ function createServer(env:Env):McpServer{
     inputSchema:z.object({})
   },async()=>output({
     oauth_authenticated:true,
+    multi_client_oauth:true,
+    client_binding_present:typeof props.oauthClientId==="string",
     github_user_authorized:true,
     erp_configuration_present:Boolean(env.ERP_BASE_URL&&env.ERP_API_KEY&&env.ERP_API_SECRET),
     read_only:true,
@@ -628,7 +630,9 @@ export default new OAuthProvider<Env>({
   apiRoute:"/mcp",
   authorizeEndpoint:"/authorize",
   clientRegistrationEndpoint:"/register",
+  clientIdMetadataDocumentEnabled:true,
   defaultHandler:GitHubHandler as any,
   tokenEndpoint:"/token",
   resourceMetadata:{resource:"https://mcp.erclens.com/mcp"}
 });
+

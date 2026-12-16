@@ -218,3 +218,68 @@ date windows, or other DocTypes without a separate workload/security review.
 
 **Deployment:** GitHub commits do not install ERPNext Server Scripts or
 deploy Cloudflare automatically. Deploy and validate before using production.
+
+
+## Multiple OAuth connections (ChatGPT, Claude and compatible remote clients)
+
+The canonical MCP URL remains **https://mcp.erclens.com/mcp**. This change keeps
+the existing OAuth KV namespace, GitHub OAuth app and numeric GitHub account
+allowlist, resource audience, and ERP integration bindings intact. Existing
+issued ChatGPT grants need not be recreated; newly issued grants additionally
+carry their registered OAuth client ID. No ERP tool name, input schema or
+backend API is changed by this OAuth update.
+
+Clients can register through the existing dynamic client registration endpoint
+or use a supported HTTPS Client ID Metadata Document (CIMD). The latter is
+enabled with Cloudflare's public-fetch security flag. If a hosted client does
+not support CIMD or its metadata is unavailable, use dynamic registration.
+
+### Claude web/desktop
+
+1. Customize > Connectors > Add > Custom > Web; enter the canonical MCP URL.
+2. Select OAuth; choose Claude's published identity (CIMD) or automatic
+   registration (DCR). Do not paste ERP API credentials into Claude.
+3. Approve ERC ERPNext MCP and sign in with the already authorized GitHub user.
+   The GitHub OAuth app still redirects to https://mcp.erclens.com/callback.
+   Claude's own callback (https://claude.ai/api/mcp/auth_callback) belongs to
+   its downstream MCP client registration, not the GitHub OAuth app.
+4. Enable the connector; test erp_connection_status first. It does not query
+   ERPNext. Confirm oauth_authenticated, github_user_authorized, read_only
+   and multi_client_oauth are true; client_binding_present is true for new grants.
+5. Configure Claude to ask before every tool use that reads live ERP data,
+   especially aggregate and universal reads. Existing ChatGPT permissions
+   should remain unchanged. Client-side consent is a policy, not a
+   server-verifiable approval signal.
+
+Different registered client IDs have separate OAuth grants and tokens. New
+authorization also preserves existing grants for other installations of the same
+client ID; each grant can expire or be revoked independently via the provider.
+The ERP authorization identity and data permissions remain shared; this is
+not multi-user ERP access. Never share access/refresh tokens or approve an
+unexpected client. Revoke lost or unwanted grants through the client/provider
+rather than simply relying on closing a browser tab.
+
+### Verification and rollout
+
+Run with Node 24: `npm install && npm run check && npm run test:oauth`, then
+`npx wrangler deploy --dry-run`. The OAuth unit suite uses in-memory KV and
+does not contact GitHub or ERP. Before merging/deploying, ensure the build passes.
+After deployment:
+
+- Check health build ID is multi-client-oauth-20261216-1.
+- Check protected resource and authorization server discovery and anonymous
+  MCP requests return the expected authentication challenge.
+- Confirm the existing ChatGPT session still calls erp_connection_status
+  without reconnecting.
+- Connect Claude independently, confirm tool discovery and connection status.
+- Start two consent flows in the same browser and complete them in reverse
+  order. Check both authenticated sessions remain usable.
+- Revoke only the new test grant, verify it fails without breaking ChatGPT.
+- Reject a GitHub account other than the existing approved account.
+- Test a metadata-only tool in both clients; ask the owner before reading live
+  ERP records. Check no write tools are exposed.
+
+Rollback: restore the last known-good Worker version in Cloudflare; do not
+delete OAUTH_KV or rotate existing secrets. An approval page opened before the
+update may need to be restarted; legacy in-flight GitHub callbacks are accepted
+for their original state lifetime.

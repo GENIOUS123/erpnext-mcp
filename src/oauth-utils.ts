@@ -86,4 +86,7 @@ export type Props = {
 	name: string | null;
 	email: string | null;
 	githubId: string;
+	// Optional for pre-upgrade grants; never required for existing ChatGPT tokens.
+	oauthClientId?: string;
 };
+
