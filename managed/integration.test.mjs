@@ -89,3 +89,25 @@ test("inherited read-only: use actual user permissions, project fields, deny wri
   assert.equal((await call("/inherited/read",q,apiKey)).status,403);
  }finally{globalThis.fetch=original}
 });
+
+test("provisioning returns safe actionable diagnostics without exposing credentials",async()=>{
+ const {db,m}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const store=new ManagedStore({storage:db},env), original=globalThis.fetch, good=env.MANAGED_ENCRYPTION_KEY;
+ const form={name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90};
+ const call=async(body=form)=>{const r=await store.fetch(new Request("https://internal/admin/create",{method:"POST",body:JSON.stringify(body)}));const result=await r.json();assert.ok(!JSON.stringify(result).includes(form.credentials.secret));return {status:r.status,...result};};
+ try{
+   globalThis.fetch=async()=>{throw Error("unexpected request");};
+   assert.equal((await call({...form,credentials:{key:"bad",secret:"bad"}})).code,"invalid_registration");
+   assert.equal((await call({...form,policy:{mode:"wrong"}})).code,"invalid_policy");
+   env.MANAGED_ENCRYPTION_KEY="invalid";assert.equal((await call()).code,"encryption_unavailable");env.MANAGED_ENCRYPTION_KEY=good;
+   env.ERP_ORIGIN="";assert.equal((await call()).code,"erp_origin_invalid");env.ERP_ORIGIN="https://erp.erchms.com";
+   assert.equal((await call()).code,"erp_connection_failed");
+   globalThis.fetch=async()=>new Response("fake_secret_123",{status:403});assert.equal((await call()).code,"erp_auth_rejected");
+   globalThis.fetch=async()=>new Response("fake_secret_123",{status:502});assert.equal((await call()).code,"erp_http_error");
+   globalThis.fetch=async()=>Response.json({message:"Guest"});assert.equal((await call()).code,"erp_identity_missing");
+   globalThis.fetch=async()=>Response.json({message:"other@example.test"});assert.equal((await call()).code,"erp_identity_mismatch");
+   assert.equal([...m.keys()].filter(k=>k.startsWith("u:")).length,0);
+   globalThis.fetch=async()=>Response.json({message:form.erpUser});assert.equal((await call()).status,200);
+   assert.equal((await call()).code,"duplicate_user");
+ }finally{globalThis.fetch=original;}
+});
