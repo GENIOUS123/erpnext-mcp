@@ -15,9 +15,16 @@ const json=(data:unknown,status=200)=>Response.json(data,{status,headers:{"Cache
 const deny=()=>json({error:"Unauthorized or inactive key"},401);
 const SESSION_COOKIE="__Secure-erc-managed-admin";
 const SESSION_SECONDS=8*60*60;
-const loginEnabled=(env:Env)=>env.MANAGED_ADMIN_AUTH_MODE==="password"&&
-  typeof env.MANAGED_ADMIN_USERNAME==="string"&&env.MANAGED_ADMIN_USERNAME.length>=1&&env.MANAGED_ADMIN_USERNAME.length<=120&&
-  typeof env.MANAGED_ADMIN_PASSWORD==="string"&&env.MANAGED_ADMIN_PASSWORD.length>=16&&env.MANAGED_ADMIN_PASSWORD.length<=512;
+const adminLoginIssue=(env:Env):string|null=>{
+  if(env.MANAGED_ADMIN_AUTH_MODE!=="password")return "password_mode_not_enabled";
+  if(typeof env.MANAGED_ADMIN_USERNAME!=="string"||!env.MANAGED_ADMIN_USERNAME)return "username_binding_missing";
+  if(env.MANAGED_ADMIN_USERNAME.length>120)return "username_length_invalid";
+  if(env.MANAGED_ADMIN_PASSWORD===undefined||env.MANAGED_ADMIN_PASSWORD==="")return "password_binding_missing";
+  if(typeof env.MANAGED_ADMIN_PASSWORD!=="string")return "password_binding_not_text";
+  if(env.MANAGED_ADMIN_PASSWORD.length<16||env.MANAGED_ADMIN_PASSWORD.length>512)return "password_length_invalid";
+  return null;
+};
+const loginEnabled=(env:Env)=>adminLoginIssue(env)===null;
 const sessionCookie=(token:string,maxAge=SESSION_SECONDS)=>SESSION_COOKIE+"="+token+"; Path=/managed/admin; Max-Age="+maxAge+"; Secure; HttpOnly; SameSite=Strict";
 const sessionToken=(req:Request)=>{const match=(req.headers.get("Cookie")||"").split(";").map(s=>s.trim()).filter(s=>s.startsWith(SESSION_COOKIE+"="));const v=match.length===1?match[0].slice(SESSION_COOKIE.length+1):"";return /^[a-f0-9]{64}$/.test(v)?v:"";};
 const sessionProof=(env:Env,token:string)=>digest(JSON.stringify([token,env.MANAGED_ADMIN_USERNAME,env.MANAGED_ADMIN_PASSWORD]));
@@ -144,7 +151,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1-admin-ready",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1-admin-diagnostic",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
