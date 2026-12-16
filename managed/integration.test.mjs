@@ -225,3 +225,34 @@ test("V5 three-year summaries: indexed surgery COUNT and revenue SUM, 500 group 
    assert.equal((await call("/inherited/aggregate",revenue,apiKey)).status,403);
  }finally{globalThis.fetch=original;}
 });
+
+test("published MCP tool schemas use portable object tuple-tail schemas without widening validation",async()=>{
+ const origin="https://managed.example.test",calls=[];
+ const env={MANAGED_PUBLIC_ORIGIN:origin,MANAGED_STORE:{idFromName:x=>x,get:()=>({fetch:async(input,init)=>{
+   const path=new URL(input).pathname;
+   if(path==="/auth")return Response.json({ok:true});
+   calls.push({path,body:JSON.parse(init.body)});
+   return Response.json({ok:true});
+ }})}};
+ let id=0;
+ async function rpc(method,params){
+   const r=await worker.fetch(new Request(origin+"/managed/mcp",{method:"POST",headers:{Authorization:"Bearer synthetic-test-key",Accept:"application/json, text/event-stream","Content-Type":"application/json","MCP-Protocol-Version":"2025-03-26"},body:JSON.stringify({jsonrpc:"2.0",id:++id,method,params})}),env);
+   const raw=await r.text();assert.equal(r.status,200,raw);
+   return JSON.parse(r.headers.get("content-type")?.includes("text/event-stream")?raw.split("\n").find(line=>line.startsWith("data:")).slice(5):raw);
+ }
+ const list=await rpc("tools/list",{});assert.ok(list.result,JSON.stringify(list));
+ const names=["erp_list_records","erp_count_records","erp_aggregate_records"];
+ for(const name of names){
+   const schema=list.result.tools.find(t=>t.name===name).inputSchema;
+   const equals=schema.properties.equals;assert.equal(equals.maxItems,4);assert.deepEqual(equals.default,[]);
+   assert.deepEqual(equals.items.items,{not:{}});assert.equal(equals.items.minItems,2);assert.equal(equals.items.maxItems,2);
+   assert.equal(equals.items.prefixItems[0].type,"string");assert.equal(schema.additionalProperties,false);
+ }
+ const args={doctype:"Sales Invoice",metric:"sum",sum_field:"base_grand_total",date_from:"2026-12-01",date_to_exclusive:"2026-12-17"};
+ let r=await rpc("tools/call",{name:"erp_aggregate_records",arguments:{...args,equals:[["docstatus",1]]}});assert.ok(!r.error&&!r.result.isError,JSON.stringify(r));assert.deepEqual(calls.at(-1).body.equals,[["docstatus",1]]);
+ r=await rpc("tools/call",{name:"erp_aggregate_records",arguments:args});assert.ok(!r.error&&!r.result.isError,JSON.stringify(r));assert.deepEqual(calls.at(-1).body.equals,[]);
+ const previous=calls.length;
+ for(const equals of [[["docstatus",1,"extra"]],[[1,1]],[["docstatus"]],[["docstatus",{unsafe:true}]],Array.from({length:5},()=>["docstatus",1])]){
+   r=await rpc("tools/call",{name:"erp_aggregate_records",arguments:{...args,equals}});assert.ok(r.error||r.result?.isError,JSON.stringify(r));assert.equal(calls.length,previous);
+ }
+});
