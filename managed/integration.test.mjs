@@ -63,13 +63,13 @@ test("managed admin login: missing config, protected page, origin, session cooki
 
 test("inherited read-only: use actual user permissions, project fields, deny writes, switch policy without changing key",async()=>{
  const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
- const s=new ManagedStore({storage:db},env);const original=globalThis.fetch;let denied=false,reads=0,paths=[];
+ const s=new ManagedStore({storage:db},env);const original=globalThis.fetch;let denied=false,reads=0,paths=[],metadataSize=1113737,largeRecords=false;
  globalThis.fetch=async(url,opts)=>{const u=new URL(url);paths.push(u.pathname);assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");
    if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
    if(denied)return new Response(null,{status:403});
-   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:"Sales Invoice",fields:[{fieldname:"customer",fieldtype:"Link"},{fieldname:"api_secret",fieldtype:"Data"},{fieldname:"mystery",fieldtype:"Password"}]}]});
+   if(u.pathname.endsWith("getdoctype"))return Response.json({padding:"x".repeat(metadataSize),docs:[{name:"Sales Invoice",fields:[{fieldname:"customer",fieldtype:"Link"},{fieldname:"api_secret",fieldtype:"Data"},{fieldname:"mystery",fieldtype:"Password"}]}]});
    if(u.pathname==="/api/resource/Sales%20Invoice"){
-     reads++;return Response.json({data:[{name:"SI-1",customer:"CUST-1",api_secret:"should-not-leak"}]});
+     reads++;return Response.json({data:[{name:"SI-1",customer:largeRecords&&u.searchParams.get("fields")?.includes("customer")?"x".repeat(150001):"CUST-1",api_secret:"should-not-leak"}]});
    }throw Error("Unexpected ERP endpoint");
  };
  const call=(path,body,key)=>s.fetch(new Request("https://internal"+path,{method:body===undefined?"GET":"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})}));
@@ -80,7 +80,9 @@ test("inherited read-only: use actual user permissions, project fields, deny wri
   assert.equal((await call("/inherited/read",q,apiKey)).status,403);assert.equal(reads,0);
   assert.equal((await call("/admin/change",{id:user.id,action:"policy",policy:{mode:"inherit_erp"}})).status,200);
   const r=await call("/inherited/read",q,apiKey);assert.equal(r.status,200);const payload=await r.json();assert.deepEqual(payload.records,[{customer:"CUST-1"}]);assert.ok(!JSON.stringify(payload).includes("should-not-leak"));
-  const meta=await (await call("/inherited/schema",{doctype:"Sales Invoice"},apiKey)).json();assert.ok(meta.fields.includes("customer"));assert.ok(!meta.fields.includes("api_secret"));assert.ok(!meta.fields.includes("mystery"));
+  const meta=await (await call("/inherited/schema",{doctype:"Sales Invoice"},apiKey)).json();assert.ok(meta.fields.includes("customer"));assert.ok(!meta.fields.includes("api_secret"));assert.ok(!meta.fields.includes("mystery"));assert.equal(meta.padding,undefined);
+  metadataSize=2100000;const tooLarge=await call("/inherited/schema",{doctype:"Sales Invoice"},apiKey);assert.equal(tooLarge.status,502);assert.equal((await tooLarge.json()).stage,"doctype_metadata");metadataSize=1113737;
+  largeRecords=true;const recordTooLarge=await call("/inherited/read",q,apiKey);assert.equal(recordTooLarge.status,502);assert.equal((await recordTooLarge.json()).stage,"record_list");largeRecords=false;
   assert.equal((await call("/inherited/read",{...q,fields:["api_secret"]},apiKey)).status,403);
   assert.equal((await call("/inherited/read",{...q,doctype:"Server Script"},apiKey)).status,403);assert.ok(!paths.includes("/api/resource/Server%20Script"));
   denied=true;assert.equal((await call("/inherited/read",q,apiKey)).status,403);denied=false;
