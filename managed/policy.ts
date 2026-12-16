@@ -46,18 +46,18 @@ const identityDocType=/^(?:Patient|Employee|User|Lead|Customer|Supplier|Healthca
 export const privacyPolicyId="managed-no-personal-data-v1";
 export const REDACTED="[REDACTED]";
 export function privateRecordName(doctype:string):boolean{return identityDocType.test(doctype);}
-const privateFieldPattern=/(?:phone|mobile|mobileno|mobno|telephone|whatsapp|contact|email|e_mail|fax|address|postal|pincode|zip_code|aadhaar|aadhar|adhar|uidai|national_?id|tax_?id|identity_?number|passport|voter_?id|driving_?licen[cs]e|social_?security|bank|account_?no|account_?number|acc_?no|a_?c_?no|routing_?number|iban|swift|ifsc|micr|upi|virtual_?payment|vpa|(?:credit|debit)_?card|card_?(?:number|no|holder|expiry|expiration)|cvv|cvc|birth|date_?of_?birth|first_?name|middle_?name|last_?name|full_?name|given_?name|surname|(?:patient|employee|customer|supplier|practitioner|person|user|lead|guardian|father|mother|spouse|beneficiary|nominee|holder)_?name|personal_?id|(?:patient|employee|person|user|lead|customer|supplier)_?(?:id|number|no)|medical_?record_?(?:id|no|number)|uhid|(?:^|_)mrn(?:$|_)|display_?name|party_?name|remarks?|comments?|notes?|description|narrative|free_?text|medical_?history)/i;
+const privateFieldPattern=/(?:phone|mobile|mobileno|mobno|telephone|whatsapp|contact|email|e_mail|fax|address|postal|pincode|zip_code|aadhaar|aadhar|adhar|uidai|national_?id|tax_?id|identity_?number|passport|voter_?id|driving_?licen[cs]e|social_?security|bank|account_?no|account_?number|acc_?no|a_?c_?no|routing_?number|iban|swift|ifsc|micr|upi|virtual_?payment|vpa|(?:credit|debit)_?card|card_?(?:number|no|holder|expiry|expiration)|cvv|cvc|birth|date_?of_?birth|first_?name|middle_?name|last_?name|full_?name|given_?name|surname|(?:patient|employee|customer|supplier|practitioner|person|user|lead|guardian|father|mother|spouse|beneficiary|nominee|holder)_?name|personal_?id|(?:patient|employee|person|user|lead|customer|supplier)_?(?:id|number|no)|medical_?record_?(?:id|no|number)|mrd_?(?:id|no|number)|mrn_?(?:id|no|number)|uhid|(?:^|_)(?:mrd|mrn)(?:$|_)|display_?name|party_?name|remarks?|comments?|notes?|description|narrative|free_?text|medical_?history)/i;
 const privateShortField=/(?:^|_)(?:pan|dob|ssn|tin|taxid|gstin|pin|owner|modified_by)(?:$|_)/i;
 export function privateField(value:string):boolean {
   const normalized=value.normalize("NFKC").replace(/([a-z])([A-Z])/g,"$1_$2").toLowerCase().replace(/[^a-z0-9]+/g,"_");
-  return privateFieldPattern.test(normalized)||privateShortField.test(normalized)||privateFieldPattern.test(normalized.replace(/_/g,""))||/(?:^|_)(?:pan|dob|ssn|gstin|cvv|cvc)(?:no|number|id)(?:$|_)/i.test(normalized);
+  return /^(?:custom_)?patient$/.test(normalized)||privateFieldPattern.test(normalized)||privateShortField.test(normalized)||privateFieldPattern.test(normalized.replace(/_/g,""))||/(?:^|_)(?:pan|dob|ssn|gstin|cvv|cvc)(?:no|number|id)(?:$|_)/i.test(normalized);
 }
 export function sensitiveValue(value:unknown):boolean {
   if(typeof value!=="string")return false;
   const v=value.normalize("NFKC").replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g,"");
   // Do not mistake normal ISO dates/timestamps for identity numbers.
   if(/^\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})?)?$/.test(v))return false;
-  return /@/.test(v)||/(?:\p{Nd}[\s().+\-/]*){7,}/u.test(v)||/\b[A-Z]{4}0[A-Z0-9]{6}\b/i.test(v)||/\b[A-Z]{5}\d{4}[A-Z]\b/i.test(v)||/\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b/i.test(v)||/\b[A-Z]\d{7}\b/i.test(v)||/(?:aadhaar|aadhar|adhar|account number|bank account|phone number|mobile number|passport number|pan number|email address|password|api key)\s*[:=]/i.test(v);
+  return /@/.test(v)||/\b(?:PTNT|PATIENT|MRD|MRN|UHID)(?:[-_:]+[A-Z0-9][A-Z0-9-]*| +[0-9][A-Z0-9-]*)/i.test(v)||/(?:\p{Nd}[\s().+\-/]*){7,}/u.test(v)||/\b[A-Z]{4}0[A-Z0-9]{6}\b/i.test(v)||/\b[A-Z]{5}\d{4}[A-Z]\b/i.test(v)||/\b[A-Z]{2}\d{2}[A-Z0-9]{10,30}\b/i.test(v)||/\b[A-Z]\d{7}\b/i.test(v)||/(?:aadhaar|aadhar|adhar|account number|bank account|phone number|mobile number|passport number|pan number|email address|password|api key)\s*[:=]/i.test(v);
 }
 function maskValue(doctype:string,field:string,value:unknown):unknown {
   if(privateField(field)||(field==="name"||field==="title")&&privateRecordName(doctype)||sensitiveValue(value))return REDACTED;
