@@ -1,6 +1,6 @@
 import {McpServer,createMcpHandler} from "@modelcontextprotocol/server";
 import {z} from "zod";
-import {catalog,validateManagedPolicy,plan,isInherited,safeDoctype,metadataFields,analyticsFields,planInherited,privacyPolicyId,projectPrivateRecord,safeAgentName,sensitiveValue,type ManagedPolicy} from "./policy";
+import {catalog,validateManagedPolicy,plan,isInherited,safeDoctype,metadataFields,analyticsFields,planInherited,privacyPolicyId,projectPrivateRecord,safeAgentName,sensitiveValue,safeField,type ManagedPolicy} from "./policy";
 import {adminIdentity,digest,equal,parseKey,randomHex,seal,open} from "./security";
 import {adminPage,loginPage} from "./ui";
 interface Env {
@@ -137,29 +137,56 @@ async function inheritedMetadata(env:Env,creds:Cred,doctype:string) {
   const fields=metadataFields(doctype,meta),filterable=metadataFields(doctype,meta,true);
   const doc=meta.docs.find((d:any)=>d?.name===doctype);
   const links:Record<string,string>=Object.fromEntries(doc.fields.filter((f:any)=>filterable.includes(f.fieldname)&&f.fieldtype==="Link"&&QUERY_LINKS.get(f.fieldname)===f.options).map((f:any)=>[f.fieldname,f.options]));
-  return {fields,filterable,analytics:analyticsFields(doctype,meta),links};
+  return {fields,filterable,analytics:analyticsFields(doctype,meta),links,knownFields:new Set<string>([...fields,...doc.fields.map((f:any)=>f.fieldname).filter((f:unknown)=>typeof f==="string")])};
+}
+// Recovery is a machine-readable contract for an MCP agent, not an automatic
+// business-metric substitution. Only already-approved metadata is returned.
+type QueryMetadata=Awaited<ReturnType<typeof inheritedMetadata>>;
+const ANALYTICS_INSTRUCTIONS="For ERP analytics, work like a data analyst: identify the exact requested KPI, DocType, dates, document status, units and grouping. Call erp_describe_doctype for every source and business link before constructing a query; use advertised sum_fields, group_fields, date_fields and business_links. For complex joins preview erp_managed_query_plan, then execute erp_managed_universal_read; it validates a fresh plan even if the preview was skipped. If a tool returns managed_schema_repair_required, inspect the approved metadata, correct only an equivalent field or link and retry at most twice. For approved chunking split into disjoint windows and merge only complete additive results. A policy or permission denial is final for that request. Never change business meaning, date range, submission filters, or switch to legacy tools, raw record extraction or browser to bypass policy. Distinguish procedure counts and invoice totals from verified official MIS metrics.";
+const RECOVERY_RULE="Keep metric meaning, date field, date range, filters and permissions unchanged. Never substitute a different business dimension, remove a restriction, switch tools to bypass a denial, or claim partial results are complete.";
+class ManagedQueryRecovery extends Error {
+ constructor(readonly payload:Record<string,unknown>){super("Managed query recovery");}
+}
+function recoverField(doctype:string,meta:QueryMetadata,argument:"sum_field"|"group_by"|"date_field"|"join_link",requested:string|undefined,knownPolicyBlock=false):never{
+ const blocked=knownPolicyBlock||!!requested&&(!safeField(requested)||meta.knownFields.has(requested));
+ const choices=argument==="sum_field"?meta.analytics.sums:argument==="group_by"?meta.analytics.groups:argument==="date_field"?meta.analytics.dates:Object.keys(meta.links);
+ throw new ManagedQueryRecovery({
+   error:blocked?"Requested field or relationship is not approved for this operation.":"Requested field or relationship is not recognized in the approved schema.",
+   code:blocked?"managed_policy_denied":"managed_schema_repair_required",
+   argument,doctype,retryable:!blocked,complete:false,aggregate_executed:false,
+   approved_choices:choices.slice(0,100),business_links:meta.links,
+   next_action:blocked?"stop_and_explain":"discover_and_retry_equivalent",
+   discovery_tool:"erp_describe_doctype",discovery_arguments:{doctype},
+   retry_tool:"erp_managed_universal_read",max_retries:blocked?0:2,
+   guidance:blocked?RECOVERY_RULE+" Admin review is required for the blocked metric.":RECOVERY_RULE+" Discover exact fields and retry only if an equivalent approved field or relationship can be verified; otherwise stop and explain."
+ });
 }
 // Planning uses fresh metadata and index profile under the current ERP user.
 // The profile is an estimate, not a database EXPLAIN or cancellation guarantee.
 async function prepareUniversal(env:Env,creds:Cred,v:UniversalInput){
  const source=await inheritedMetadata(env,creds,v.doctype);
  const q=planInherited({doctype:v.doctype,fields:["name"],equals:v.equals},source.fields,source.filterable);
+ if(!source.analytics.dates.includes(v.date_field??"creation"))recoverField(v.doctype,source,"date_field",v.date_field);
  const dates=dateFilters(v,source.analytics.dates,true,true);
- if(v.metric==="sum"&&(!v.sum_field||!source.analytics.sums.includes(v.sum_field))||v.metric==="count"&&v.sum_field)throw Error("Metric or grouping field is not approved");
+ if(v.metric==="sum"&&(!v.sum_field||!source.analytics.sums.includes(v.sum_field)))recoverField(v.doctype,source,"sum_field",v.sum_field);
+ if(v.metric==="count"&&v.sum_field)throw new ManagedQueryRecovery({error:"COUNT must not supply a sum_field.",code:"managed_schema_repair_required",argument:"sum_field",retryable:true,complete:false,aggregate_executed:false,next_action:"remove_inapplicable_sum_field",retry_tool:"erp_managed_universal_read",max_retries:2,guidance:RECOVERY_RULE});
  let last=source,lastDoc=v.doctype;
  const seen=new Set([v.doctype]);
  for(const j of v.joins){
-   if(seen.has(j.doctype)||last.links[j.link_field]!==j.doctype)throw Error("Unapproved or cyclic business link");
+   if(seen.has(j.doctype)||last.links[j.link_field]!==j.doctype)recoverField(lastDoc,last,"join_link",j.link_field,seen.has(j.doctype)||last.knownFields.has(j.link_field));
    seen.add(j.doctype);
    last=await inheritedMetadata(env,creds,j.doctype);lastDoc=j.doctype;
  }
- if(v.joins.length&&!v.group_by||v.group_by&&!last.analytics.groups.includes(v.group_by))throw Error("Metric or grouping field is not approved");
+ if(v.joins.length&&!v.group_by||v.group_by&&!last.analytics.groups.includes(v.group_by))recoverField(lastDoc,last,"group_by",v.group_by,v.group_by==="sales_partner");
  const profile=(await erp(env,creds,"/api/method/erp_mcp_table_profile",{doctype:q.doctype},150000,"managed_query_profile")).message;
  if(profile?.doctype!==q.doctype||typeof profile.approximate_rows!=="number"||!Number.isFinite(profile.approximate_rows)||profile.approximate_rows<0||!Array.isArray(profile.indexes))throw Error("Managed query profile unavailable");
  const date=v.date_field??"creation",eq=new Set(v.equals.map(([f])=>f));
  const indexed=profile.indexes.some((x:any)=>Array.isArray(x?.columns)&&x.columns.every((f:any)=>typeof f==="string")&&x.columns.includes(date)&&x.columns.slice(0,x.columns.indexOf(date)).every((f:string)=>eq.has(f)));
  const days=(Date.parse(v.date_to_exclusive)-Date.parse(v.date_from))/86400000;
- if(!indexed&&(days>RECORD_RANGE_DAYS||profile.approximate_rows>UNINDEXED_TABLE_MAX))throw Error("Managed query requires an eligible index or smaller indexed scope");
+ if(!indexed&&(days>RECORD_RANGE_DAYS||profile.approximate_rows>UNINDEXED_TABLE_MAX)){
+   const chunkable=profile.approximate_rows<=UNINDEXED_TABLE_MAX;
+   throw new ManagedQueryRecovery({error:chunkable?"Long unindexed query requires non-overlapping windows of at most 31 days.":"Large unindexed table requires an eligible index; smaller windows are not enough under policy.",code:"managed_query_index_required",retryable:chunkable,aggregate_executed:false,complete:false,next_action:chunkable?"split_complete_disjoint_windows":"stop_and_request_index_review",...(chunkable?{max_chunk_days:RECORD_RANGE_DAYS}:{}),max_retries:chunkable?2:0,guidance:RECOVERY_RULE+" For approved date partitions run sequentially and combine all complete disjoint additive results."});
+ }
  return {filters:[...dates,...q.filters],lastDoc,plan:{approved:true,policy:QUERY_POLICY,source:v.doctype,metric:v.metric,sum_field:v.sum_field??null,group_by:v.group_by??null,joins:v.joins,date_field:date,date_from:v.date_from,date_to_exclusive:v.date_to_exclusive,index_eligible:indexed,estimated_table_rows:profile.approximate_rows,max_groups:SUMMARY_MAX_GROUPS,intermediate_group_limit:SUMMARY_MAX_GROUPS,execution:"ERP permission-aware aggregate then bounded primary-key lookup; no SQL, no row multiplication",readOnly:true}};
 }
 function numericAggregate(raw:unknown,metric:UniversalInput["metric"]):number{
@@ -315,7 +342,7 @@ export class ManagedStore {
     }
     const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
     if(path==="/auth")return json({ok:true});
-    if(path==="/capabilities")return json({readOnly:true,policy:isInherited(a.policy)?a.policy:a.policy.map(r=>({...r,territories:r.territories.map(t=>sensitiveValue(t)?"[REDACTED]":t)})),privacy_policy:privacyPolicyId,privacy_enforced:true,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,metadata_timeout_seconds:15,record_max_bytes:150000,date_range_days:RECORD_RANGE_DAYS,summary_date_range_years:isInherited(a.policy)?SUMMARY_RANGE_YEARS:0,summary_max_groups:isInherited(a.policy)?SUMMARY_MAX_GROUPS:0,summary_long_range_requires_index:true,summary_unindexed_chunk_days:RECORD_RANGE_DAYS,summary_all_time:false,universal_query:isInherited(a.policy),universal_max_joins:2,universal_intermediate_groups:500,universal_unindexed_table_max:UNINDEXED_TABLE_MAX},query_policy:QUERY_POLICY,preferred_analytics_tool:isInherited(a.policy)?"erp_managed_universal_read":null,scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(path==="/capabilities")return json({readOnly:true,policy:isInherited(a.policy)?a.policy:a.policy.map(r=>({...r,territories:r.territories.map(t=>sensitiveValue(t)?"[REDACTED]":t)})),privacy_policy:privacyPolicyId,privacy_enforced:true,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,metadata_timeout_seconds:15,record_max_bytes:150000,date_range_days:RECORD_RANGE_DAYS,summary_date_range_years:isInherited(a.policy)?SUMMARY_RANGE_YEARS:0,summary_max_groups:isInherited(a.policy)?SUMMARY_MAX_GROUPS:0,summary_long_range_requires_index:true,summary_unindexed_chunk_days:RECORD_RANGE_DAYS,summary_all_time:false,universal_query:isInherited(a.policy),universal_max_joins:2,universal_intermediate_groups:500,universal_unindexed_table_max:UNINDEXED_TABLE_MAX},query_policy:QUERY_POLICY,analytics_workflow:isInherited(a.policy)?ANALYTICS_INSTRUCTIONS:null,preferred_analytics_tool:isInherited(a.policy)?"erp_managed_universal_read":null,scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
     if(!["/read","/inherited/read","/inherited/schema","/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path))return json({error:"Not found"},404);
     if(this.inFlight>=4)return json({error:"Managed concurrency limit reached. Run fewer simultaneous calls and retry.",code:"concurrency_limit",retry_after_seconds:3},429);
     if(["/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path)&&this.countInFlight)return json({error:"Only one managed aggregate can run at a time. Retry shortly.",code:"count_concurrency_limit",retry_after_seconds:3},429);
@@ -414,6 +441,11 @@ export class ManagedStore {
       return json({doctype:v.doctype,records,scope:a.policy.find(p=>p.doctype===v.doctype)?.allTerritories?"All approved ERP-visible territories":"Restricted territories",readOnly:true});
     }catch(e){
       await this.audit("read_denied",a.id);
+      if(e instanceof ManagedQueryRecovery){
+        const current=await this.authorized(req.headers.get("Authorization"));
+        if(!current||current.revision!==a.revision)return deny();
+        return json(e.payload,403);
+      }
       if((e instanceof ErpHttpError||e instanceof ErpConnectionError)&&e.stage==="summary_index_profile")return json({error:"ERP could not verify an eligible index for the long summary. Use non-overlapping date windows of at most 31 days, one aggregate at a time; combine only complete additive counts or sums. Never bypass actual ERP data permission errors.",code:"summary_index_unavailable",max_chunk_days:RECORD_RANGE_DAYS},403);
       if(e instanceof ErpHttpError)return json({error:e.status===401||e.status===403?"ERP rejected the current user's request. Check their actual ERP permissions.":"ERP request failed (HTTP "+e.status+").",code:"erp_http_error",stage:e.stage,erp_status:e.status},e.status===401||e.status===403?403:502);
       if(e instanceof ErpConnectionError)return json({error:e.code==="erp_response_too_large"?(e.stage==="doctype_metadata"?"ERP DocType metadata exceeds the 2 MiB limit.":"ERP record response exceeds 150 KB. Retry with fewer fields or rows."):"ERP connection or response failed.",code:e.code,stage:e.stage},502);
@@ -421,7 +453,10 @@ export class ManagedStore {
       const known:Record<string,string>={"Fields not approved by metadata":"Requested fields are unavailable or protected. Use erp_describe_doctype.","Invalid equality filter":"Filter field or value is not allowed. Use filterable_fields from erp_describe_doctype.","Protected or invalid DocType":"DocType is invalid or blocked by the mandatory security/privacy policy.","Unsupported or inaccessible DocType metadata":"DocType metadata is unavailable or unsupported (e.g. child or Single DocType).","Date range requires an approved date field and both dates":"Select a date_fields entry and supply both dates.","Date range must be 1 to 31 days":"Individual records must use a 1–31 day date range, with exclusive end date.","Summary date range must be within 3 years":"Summaries require a valid date range of up to 3 calendar years, with exclusive end date.","All-time summaries are not supported":"Provide a bounded summary date range of up to 3 calendar years (all_time is no longer supported).","Long summary requires an eligible date index":"For summaries longer than 31 days, use an indexed date field and any required leading equality filters, or split the request into non-overlapping windows of at most 31 days; combine only complete additive aggregate results.","Metric or grouping field is not approved":"Choose a sum_fields/group_fields entry advertised by erp_describe_doctype.","Invalid cursor":"Cursor expired or invalid for this account or query. Begin a new page sequence.","Aggregate result invalid or too many groups":"Aggregate result is invalid or exceeds 500 groups. Narrow the range or filters. No partial total was returned.","Aggregate group is protected or invalid":"ERP returned a protected group value; use a different approved grouping."};
       if(e instanceof Error){
         const queryErrors:Record<string,string>={"Unapproved or cyclic business link":"Choose a metadata-confirmed business_links relationship, up to two non-cyclic hops.","Managed query profile unavailable":"Live ERP table profile is unavailable; no aggregate was executed.","Managed query requires an eligible index or smaller indexed scope":"Use an eligible indexed date field, or non-overlapping windows of at most 31 days when the estimated table has at most 100000 rows.","Managed query join incomplete":"A linked record was missing, invalid, or not readable by this ERP user. No partial result returned.","Managed query time budget exceeded":"Query exceeded its time budget. Narrow the scope; no partial result returned."};
-        if(Object.hasOwn(queryErrors,e.message))return json({error:queryErrors[e.message],code:"managed_query_rejected"},403);
+        if(Object.hasOwn(queryErrors,e.message)){
+          const retryable=["Managed query requires an eligible index or smaller indexed scope","Managed query time budget exceeded"].includes(e.message);
+          return json({error:queryErrors[e.message],code:"managed_query_rejected",retryable,complete:false,next_action:retryable?"narrow_scope_or_split_complete_disjoint_windows":"stop_and_explain",max_retries:retryable?2:0,guidance:RECOVERY_RULE+" For permitted disjoint windows preserve the full requested period and combine complete additive results only."},403);
+        }
       }
       const detail=e instanceof Error&&Object.hasOwn(known,e.message)?known[e.message]:null;
       if(e instanceof Error&&e.message==="Long summary requires an eligible date index")return json({error:detail,code:"summary_index_required",max_chunk_days:RECORD_RANGE_DAYS},403);
@@ -438,7 +473,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v6-query-policy",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v6.1-query-recovery",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
@@ -477,7 +512,7 @@ export default {
    if(path!=="/managed/mcp")return json({error:"Not found"},404);
    const auth=await internal("/auth");if(!auth.ok)return deny();
    const handler=createMcpHandler(()=>{
-      const s=new McpServer({name:"erc-managed-readonly",version:"1.0.0"});
+      const s=new McpServer({name:"erc-managed-readonly",version:"1.0.0"},{instructions:ANALYTICS_INSTRUCTIONS});
       const metadata={readOnlyHint:true,destructiveHint:false,openWorldHint:false};
       s.registerTool(TOOLS[0],{description:"Managed connection status",inputSchema:z.object({}),annotations:metadata},async()=>out({authenticated:true,readOnly:true}));
       s.registerTool(TOOLS[1],{description:"Approved data coverage, query policy and preferred analytics tool. For MIS counts, sums and joins use erp_managed_universal_read; it automatically plans and validates each execution.",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
@@ -487,7 +522,7 @@ export default {
       s.registerTool(TOOLS[5],{description:"Inherited mode only: permission-aware count of ERP records with no identifiers returned. Provide an approved date field and a bounded date range of up to 3 calendar years, with exclusive end date and optional approved equality filters. Ranges over 31 days require an eligible date index. If unavailable, use disjoint windows of at most 31 days, sequentially; sum complete counts only when each record belongs to exactly one window. Overall requested span must not exceed 3 years. all_time is no longer supported. No row data, arbitrary SQL, or writes.",inputSchema:portableInput(countInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/count","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[6],{description:"Server-side permission-aware COUNT or SUM, optionally GROUP BY one approved business dimension, over up to 3 calendar years with a maximum of 500 summary groups. Ranges over 31 days require an eligible date index. If unavailable, use disjoint windows of at most 31 days sequentially; merge complete additive totals by group, not raw records. Keep overall span within 3 years and final groups at most 500; report any missing or failed chunk, never claim a partial total is complete. More than 500 groups per request is rejected, never truncated. Use this instead of fetching raw record pages for MIS. Use erp_describe_doctype to discover date_fields, sum_fields and group_fields. No identifiers returned as groups, arbitrary SQL, joins, or writes. For Sales Invoice revenue use posting_date, base_grand_total and submitted docstatus=1 when consistent with the approved metric. For Clinical Procedure use a verified booking_date or end_date according to the actual surgery metric; use docstatus=1 for submitted records if appropriate. Do not equate procedure record count with completed surgery count without verifying the business rules.",inputSchema:portableInput(aggregateInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/aggregate","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[7],{description:"Optional read-only preview for complex managed analytics. Validates live ERP permissions, metadata, date bounds, business links and index eligibility without executing the aggregate. Use erp_describe_doctype first. Execution never trusts this preview; it rebuilds the plan automatically.",inputSchema:portableInput(universalInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/query-plan","POST",v);return {...out(await r.json()),isError:!r.ok};});
-      s.registerTool(TOOLS[8],{description:"PREFERRED for managed MIS analytics: COUNT or SUM and optional GROUP BY. Automatically creates and validates a fresh mandatory query plan before execution, using the current ERP user's permissions and mandatory privacy policy. Discover exact field names with erp_describe_doctype. Use joins only for metadata-confirmed business_links, up to two many-to-one hops (three DocTypes); group_by refers to the last DocType, metric and date/filter fields to the source. No arbitrary SQL, console, identity joins, child tables or writes. Up to 3 years indexed, unindexed maximum 31 days on small tables, max 500 groups including intermediate groups; narrow failed queries, never present partial results. For multi-window additive summaries combine only complete disjoint windows. For surgery or revenue match the approved MIS business rules; record COUNT and invoice SUM are not automatically official MIS measures. Prefer this tool instead of fetching raw records or using browser fallback.",inputSchema:portableInput(universalInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/universal","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[8],{description:"PREFERRED for managed MIS analytics: COUNT or SUM and optional GROUP BY. Automatically creates and validates a fresh mandatory query plan before execution, using the current ERP user's permissions and mandatory privacy policy. Discover exact field names with erp_describe_doctype. Use joins only for metadata-confirmed business_links, up to two many-to-one hops (three DocTypes); group_by refers to the last DocType, metric and date/filter fields to the source. No arbitrary SQL, console, identity joins, child tables or writes. Up to 3 years indexed, unindexed maximum 31 days on small tables, max 500 groups including intermediate groups; narrow failed queries, never present partial results. For multi-window additive summaries combine only complete disjoint windows. For surgery or revenue match the approved MIS business rules; record COUNT and invoice SUM are not automatically official MIS measures. Prefer this tool instead of fetching raw records or using browser fallback. If an error includes retryable:true, follow next_action: discover the approved schema and correct only equivalent fields or use permitted disjoint date windows. Retry a corrected request at most twice; never retry unchanged, substitute a different business metric, drop filters or bypass a policy denial. If retryable:false, stop and explain the blocked request.",inputSchema:portableInput(universalInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/universal","POST",v);return {...out(await r.json()),isError:!r.ok};});
       return s;
    });
    return handler.fetch(req);
