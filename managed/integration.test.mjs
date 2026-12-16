@@ -117,21 +117,21 @@ test("provisioning returns safe actionable diagnostics without exposing credenti
  }finally{globalThis.fetch=original;}
 });
 
-test("managed privacy applies before output and never exposes identity pagination keys",async()=>{
+test("managed privacy retains approved patient identifiers and protects unrelated identity pagination keys",async()=>{
  const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env);const original=globalThis.fetch;
  const identity="synthetic@example.test";let recordCalls=0;
  globalThis.fetch=async(url,opts)=>{
    const u=new URL(url);assert.equal(opts.method,"GET");
    if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
-   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:"Patient",fields:[{fieldname:"status",fieldtype:"Select"},{fieldname:"custom_mobile",label:"Phone",fieldtype:"Data"},{fieldname:"reference",fieldtype:"Data"}]}]});
+   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:"Patient",fields:[{fieldname:"status",fieldtype:"Select"},{fieldname:"patient_name",fieldtype:"Data"},{fieldname:"mrd_id",fieldtype:"Data"},{fieldname:"custom_mobile",label:"Phone",fieldtype:"Data"},{fieldname:"reference",fieldtype:"Data"}]}]});
    if(u.pathname==="/api/resource/Patient"){
      const requested=JSON.parse(u.searchParams.get("fields"));
      if(requested.includes("count(name) as total"))return Response.json({data:[{total:1234567,unapproved:identity}]});
      assert.ok(!requested.includes("custom_mobile"));
      if(requested.length>1)recordCalls++;
      const second=JSON.parse(u.searchParams.get("filters")||"[]").some(f=>f[0]==="name"&&f[1]===">"&&f[2]===identity);
-     return Response.json({data:[{name:second?"SYNTHETIC-SECOND":identity,status:"Active",reference:"0000 0000 0000",custom_mobile:"0000000000"}]});
+     return Response.json({data:[{name:second?"SYNTHETIC-SECOND":identity,status:"Active",patient_name:"Synthetic Patient",mrd_id:"MRD-DEMO",reference:"0000 0000 0000",custom_mobile:"0000000000"}]});
    }throw Error("Unexpected ERP endpoint");
  };
  const call=(path,body,key)=>store.fetch(new Request("https://internal"+path,{method:body===undefined?"GET":"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})}));
@@ -141,11 +141,11 @@ test("managed privacy applies before output and never exposes identity paginatio
    const schema=await (await call("/inherited/schema",{doctype:"Patient"},apiKey)).json();assert.ok(!schema.fields.includes("custom_mobile"));
    assert.equal((await call("/inherited/read",{doctype:"Patient",fields:["custom_mobile"]},apiKey)).status,403);
    assert.equal((await call("/inherited/read",{doctype:"Patient",fields:["status"],name:identity},apiKey)).status,403);
-   const q={doctype:"Patient",fields:["name","status","reference"],limit:1};
+   const q={doctype:"Patient",fields:["name","status","patient_name","mrd_id","reference"],limit:1};
    const r=await call("/inherited/read",q,apiKey);assert.equal(r.status,200);const page=await r.json();
-   assert.deepEqual(page.records,[{name:"[REDACTED]",status:"Active",reference:"[REDACTED]"}]);
+   assert.deepEqual(page.records,[{name:"[REDACTED]",status:"Active",patient_name:"Synthetic Patient",mrd_id:"MRD-DEMO",reference:"[REDACTED]"}]);
    assert.equal(page.next_after_name,null);assert.ok(page.next_cursor);assert.ok(!JSON.stringify(page).includes(identity));
-   const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);
+   const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);const nextPage=await next.json();assert.equal(nextPage.records[0].name,"SYNTHETIC-SECOND");
    assert.equal((await call("/inherited/read",{...q,cursor:"invalid.token"},apiKey)).status,403);
    const count=await call("/inherited/count",{doctype:"Patient",all_time:true},apiKey);assert.equal(count.status,200);const aggregate=await count.json();assert.equal(aggregate.total,1234567);assert.ok(!JSON.stringify(aggregate).includes(identity));assert.equal(aggregate.records,undefined);
    assert.equal((await call("/inherited/count",{doctype:"Patient",all_time:true,equals:[["status","Active"]]},apiKey)).status,403);
