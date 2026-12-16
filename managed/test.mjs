@@ -26,3 +26,18 @@ test("admin dashboard script parses and safely submits without navigation",async
  let blocked=false;await $("create").onsubmit({preventDefault(){blocked=true}});
  assert.equal(blocked,true);assert.ok(calls.some(r=>r.path==="/managed/admin/create"&&r.opts.method==="POST"));assert.match($("issued").textContent,/mock-key-not-real/);assert.equal($("issued").hidden,false);assert.equal($("key").value,"");assert.equal($("secret").value,"");assert.equal($("issueButton").disabled,false);
 });
+
+import {validateManagedPolicy,isInherited,safeDoctype,metadataFields,planInherited} from "./policy.ts";
+test("inheritance is opt-in and denies protected names/fields",()=>{
+ assert.equal(isInherited(validateManagedPolicy([])),false);
+ assert.equal(isInherited(validateManagedPolicy({mode:"inherit_erp"})),true);
+ assert.throws(()=>validateManagedPolicy({mode:"inherit_erp",extra:true}));
+ for(const d of ["Server Script","OAuth Token","Email Account","../User","__UNIVERSAL__"])assert.throws(()=>safeDoctype(d));
+ const meta={docs:[{name:"Sales Invoice",fields:[{fieldname:"customer",fieldtype:"Link"},{fieldname:"total",fieldtype:"Currency"},{fieldname:"weird_name",fieldtype:"Password"},{fieldname:"api_token",fieldtype:"Data"},{fieldname:"items",fieldtype:"Table"},{fieldname:"hidden_field",fieldtype:"Data",hidden:1}]}]};
+ const fields=metadataFields("Sales Invoice",meta);
+ assert.ok(fields.includes("customer"));assert.ok(!fields.includes("weird_name"));assert.ok(!fields.includes("api_token"));assert.ok(!fields.includes("items"));assert.ok(!fields.includes("hidden_field"));
+ assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["*"]},fields));
+ assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],equals:[["api_token","test"]]},fields));
+ assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],limit:26},fields));
+ assert.deepEqual(planInherited({doctype:"Sales Invoice",fields:["customer"],after_name:"SI-1",equals:[["customer","CUST-1"]]},fields).filters,[["name",">","SI-1"],["customer","=","CUST-1"]]);
+});
