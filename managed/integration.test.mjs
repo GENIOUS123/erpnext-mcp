@@ -256,3 +256,69 @@ test("published MCP tool schemas use portable object tuple-tail schemas without 
    r=await rpc("tools/call",{name:"erp_aggregate_records",arguments:{...args,equals}});assert.ok(r.error||r.result?.isError,JSON.stringify(r));assert.equal(calls.length,previous);
  }
 });
+
+test("V6 preferred universal analytics always plans, joins only permitted business master records, and fails closed",async()=>{
+ const {db}=storage(),origin="https://managed.example.test";
+ const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
+ env.MANAGED_STORE={idFromName:x=>x,get:()=>({fetch:(input,init)=>store.fetch(new Request(input,init))})};
+ let profileReads=0,aggregateReads=0,linkReads=0,missingLink=false,privateGroup=false,indexed=true,tableRows=90000,denyTarget=false,overflow=false,silentCap=false,wrongMetadata=false;
+ const field=(fieldname,fieldtype,options)=>({fieldname,fieldtype,options});
+ const meta={"Sales Invoice":[field("posting_date","Date"),field("grand_total","Currency"),field("business_unit","Link","Business Unit"),field("territory","Link","Territory"),field("patient","Link","Patient"),field("mobile_no","Data")],"Business Unit":[field("territory","Link","Territory"),field("company","Link","Company")],"Territory":[field("company","Link","Company"),field("status","Select")]};
+ globalThis.fetch=async(url,opts)=>{
+  const u=new URL(url),dt=u.searchParams.get("doctype");assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");
+  if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
+  if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:dt,fields:wrongMetadata&&dt==="Sales Invoice"?meta[dt].map(f=>f.fieldname==="business_unit"?{...f,options:"Patient"}:f):meta[dt]}]});
+  if(u.pathname.startsWith("/api/resource/")){
+    if(denyTarget&&u.pathname.endsWith("Business%20Unit"))return new Response(null,{status:403});
+    return Response.json({data:[{name:"SYNTHETIC"}]});
+  }
+  if(u.pathname.endsWith("erp_mcp_table_profile")){profileReads++;return Response.json({message:{doctype:dt,approximate_rows:tableRows,indexes:indexed?[{columns:["docstatus","posting_date"]}]:[]}});}
+  if(u.pathname.endsWith("frappe.client.get_list")){
+    const fields=JSON.parse(u.searchParams.get("fields")),filters=JSON.parse(u.searchParams.get("filters"));
+    if(dt==="Sales Invoice"){
+      aggregateReads++;assert.ok(profileReads>0);assert.deepEqual(filters.at(-1),["docstatus","=",1]);const g=u.searchParams.get("group_by");
+      if(Number(u.searchParams.get("limit_start"))>0)return Response.json({message:silentCap?[{[g]:"Extra",total:1}]:[]});
+      if(!g)return Response.json({message:[{total:350.25}]});
+      if(overflow)return Response.json({message:Array.from({length:501},(_,i)=>({[g]:"Unit "+i,total:1}))});
+      return Response.json({message:[{[g]:"Unit A",total:100.25,mobile_no:"9999999999"},{[g]:"Unit B",total:250}]});
+    }
+    linkReads++;assert.deepEqual(filters[0].slice(0,2),["name","in"]);const ids=filters[0][2];
+    assert.equal(fields[0],"name");
+    const next=fields[1];
+    return Response.json({message:ids.slice(0,missingLink?1:ids.length).map(name=>({name,[next]:privateGroup?"synthetic@example.test":dt==="Business Unit"?"Nagaon":"ERC",mobile_no:"9999999999"}))});
+  }
+  throw Error("Unexpected ERP endpoint");
+ };
+ const call=(path,body,key)=>store.fetch(new Request("https://internal"+path,{method:body===undefined?"GET":"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})}));
+ try{
+  const form={name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90};
+  const {user,apiKey}=await (await call("/admin/create",form)).json();assert.ok(apiKey);
+  const cap=await (await call("/capabilities",undefined,apiKey)).json();assert.equal(cap.preferred_analytics_tool,"erp_managed_universal_read");
+  const schema=await (await call("/inherited/schema",{doctype:"Sales Invoice"},apiKey)).json();assert.equal(schema.business_links.business_unit,"Business Unit");assert.ok(!schema.business_links.patient);
+  const q={doctype:"Sales Invoice",metric:"sum",sum_field:"grand_total",date_field:"posting_date",date_from:"2026-12-01",date_to_exclusive:"2026-12-16",equals:[["docstatus",1]],group_by:"territory",joins:[{link_field:"business_unit",doctype:"Business Unit"}]};
+  const planned=await call("/inherited/query-plan",q,apiKey);assert.equal(planned.status,200);assert.equal((await planned.json()).index_eligible,true);assert.equal(aggregateReads,0);
+  const execute=async input=>call("/inherited/universal",input,apiKey);
+  const direct=await execute({...q,joins:[]});assert.equal(direct.status,200);assert.equal((await direct.json()).groups.length,2);
+  const before=profileReads;const joined=await execute(q);assert.equal(joined.status,200);assert.ok(profileReads>before);
+  const result=await joined.json();assert.deepEqual(result.groups,[{territory:"Nagaon",total:350.25}]);assert.equal(result.complete,true);assert.ok(!JSON.stringify(result).includes("9999999999"));assert.ok(!JSON.stringify(result).includes("Unit A"));
+  const two=await execute({...q,group_by:"company",joins:[...q.joins,{link_field:"territory",doctype:"Territory"}]});assert.equal(two.status,200);assert.deepEqual((await two.json()).groups,[{company:"ERC",total:350.25}]);
+  const previous=aggregateReads;
+  for(const input of [{...q,joins:[{link_field:"patient",doctype:"Patient"}]},{...q,group_by:"mobile_no"},{...q,sum_field:"mobile_no"},{...q,sql:"SELECT 1"},{...q,joins:[{link_field:"business_unit",doctype:"Business Unit"},{link_field:"territory",doctype:"Business Unit"}]},{...q,date_from:"2020-01-01"}])assert.ok((await execute(input)).status>=400);
+  assert.equal(aggregateReads,previous);
+  wrongMetadata=true;assert.equal((await execute(q)).status,403);wrongMetadata=false;
+  denyTarget=true;assert.equal((await execute(q)).status,403);denyTarget=false;
+  assert.equal(aggregateReads,previous);
+  missingLink=true;const missing=await execute(q);assert.equal(missing.status,403);assert.ok(!(await missing.json()).groups);missingLink=false;
+  privateGroup=true;assert.equal((await execute(q)).status,403);privateGroup=false;
+  overflow=true;assert.equal((await execute(q)).status,403);overflow=false;
+  silentCap=true;assert.equal((await execute(q)).status,403);silentCap=false;
+  indexed=false;assert.equal((await execute(q)).status,200);tableRows=100001;assert.equal((await execute(q)).status,403);tableRows=90000;assert.equal((await execute({...q,date_from:"2026-10-01"})).status,403);indexed=true;
+  // Real MCP discovery and automatic execution, not just Durable Object paths.
+  const rpc=async(method,params)=>{const r=await worker.fetch(new Request(origin+"/managed/mcp",{method:"POST",headers:{Authorization:"Bearer "+apiKey,Accept:"application/json, text/event-stream","Content-Type":"application/json","MCP-Protocol-Version":"2025-03-26"},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}),env);const raw=await r.text();assert.equal(r.status,200,raw);return JSON.parse(r.headers.get("content-type")?.includes("text/event-stream")?raw.split("\n").find(l=>l.startsWith("data:")).slice(5):raw);};
+  const list=await rpc("tools/list",{});assert.equal(list.result.tools.length,9);assert.ok(list.result.tools.find(t=>t.name==="erp_managed_universal_read").description.includes("PREFERRED"));
+  const reply=await rpc("tools/call",{name:"erp_managed_universal_read",arguments:q});assert.ok(!reply.error&&!reply.result.isError,JSON.stringify(reply));assert.deepEqual(JSON.parse(reply.result.content[0].text).groups,[{territory:"Nagaon",total:350.25}]);
+  await call("/admin/change",{id:user.id,action:"policy",policy:[]});assert.equal((await execute(q)).status,403);
+  assert.ok(linkReads>0);
+ }finally{globalThis.fetch=original;}
+});
