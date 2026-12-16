@@ -6,6 +6,8 @@ import {
 	addApprovedClient,
 	bindStateToSession,
 	createOAuthState,
+	storeConsentRequest,
+	consumeConsentRequest,
 	generateCSRFProtection,
 	isClientApproved,
 	OAuthError,
@@ -36,7 +38,7 @@ app.get("/health", (c) => c.json({
   mode:"read-only",
   oauth:true,
   mcp_path:"/mcp",
-  build_id:"read-any-permitted-20261114-3",
+  build_id:"multi-client-oauth-20261216-1",
   universal_tool_registered:true,
   registered_tool_count:9,
   diagnostics_tool_registered:true
@@ -62,17 +64,18 @@ app.get("/authorize", async (c) => {
 
 	// Generate CSRF protection for the approval form
 	const { token: csrfToken, setCookie } = generateCSRFProtection();
+	await storeConsentRequest(csrfToken, oauthReqInfo, c.env.OAUTH_KV);
 
 	return renderApprovalDialog(c.req.raw, {
 		client: await c.env.OAUTH_PROVIDER.lookupClient(clientId),
 		csrfToken,
 		server: {
-			description: "This is a demo MCP Remote Server using GitHub for authentication.",
+			description: "Authorize this client for read-only ERC ERPNext access using your approved GitHub account.",
 			logo: "https://avatars.githubusercontent.com/u/314135?s=200&v=4",
-			name: "Cloudflare GitHub MCP Server",
+			name: "ERC ERPNext MCP",
 		},
 		setCookie,
-		state: { oauthReqInfo },
+		state: {}, // validated request is stored server-side, not posted by the browser
 	});
 });
 
@@ -84,50 +87,36 @@ app.post("/authorize", async (c) => {
 		// Read form data once
 		const formData = await c.req.raw.formData();
 
-		// Validate CSRF token
-		validateCSRFToken(formData, c.req.raw);
-
-		// Extract state from form data
-		const encodedState = formData.get("state");
-		if (!encodedState || typeof encodedState !== "string") {
-			return c.text("Missing state in form data", 400);
-		}
-
-		let state: { oauthReqInfo?: AuthRequest };
-		try {
-			state = JSON.parse(atob(encodedState));
-		} catch (_e) {
-			return c.text("Invalid state data", 400);
-		}
-
-		if (!state.oauthReqInfo || !state.oauthReqInfo.clientId) {
-			return c.text("Invalid request", 400);
-		}
+		// Validate the flow cookie and consume the provider-validated request.
+		const { clearCookie: clearCsrfCookie } = validateCSRFToken(formData, c.req.raw);
+		const csrfToken = formData.get("csrf_token") as string;
+		const oauthReqInfo = await consumeConsentRequest(csrfToken, c.env.OAUTH_KV);
 
 		// Add client to approved list
 		const approvedClientCookie = await addApprovedClient(
 			c.req.raw,
-			state.oauthReqInfo.clientId,
+			oauthReqInfo.clientId,
 			c.env.COOKIE_ENCRYPTION_KEY,
 		);
 
 		// Create OAuth state and bind it to this user's session
-		const { stateToken } = await createOAuthState(state.oauthReqInfo, c.env.OAUTH_KV);
+		const { stateToken } = await createOAuthState(oauthReqInfo, c.env.OAUTH_KV);
 		const { setCookie: sessionBindingCookie } = await bindStateToSession(stateToken);
 
 		// Set both cookies: approved client list + session binding
 		const headers = new Headers();
+		headers.append("Set-Cookie", clearCsrfCookie);
 		headers.append("Set-Cookie", approvedClientCookie);
 		headers.append("Set-Cookie", sessionBindingCookie);
 
 		return redirectToGithub(stateToken, c.env.GITHUB_CLIENT_ID, publicCallbackUri(c.env), headers);
 	} catch (error: any) {
-		console.error("POST /authorize error:", error);
+		console.error("POST /authorize failed", error instanceof OAuthError ? error.code : "server_error");
 		if (error instanceof OAuthError) {
 			return error.toResponse();
 		}
 		// Unexpected non-OAuth error
-		return c.text(`Internal server error: ${error.message}`, 500);
+		return c.text("Internal server error", 500);
 	}
 });
 
@@ -223,10 +212,13 @@ app.get("/callback", async (c) => {
 			login,
 			name,
 			githubId: String(id),
+			oauthClientId: oauthReqInfo.clientId,
 		} as Props,
 		request: oauthReqInfo,
 		scope: oauthReqInfo.scope,
 		userId: login,
+		// Independent grants even when multiple installations share one client ID.
+		revokeExistingGrants: false,
 	});
 
 	// Clear the session binding cookie (one-time use) by creating response with headers
@@ -242,3 +234,4 @@ app.get("/callback", async (c) => {
 });
 
 export { app as GitHubHandler };
+
