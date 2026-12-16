@@ -18,13 +18,19 @@ test("admin dashboard script parses and safely submits without navigation",async
  const script=adminPage.match(/<script>([\s\S]*?)<\/script>/)[1];const compiled=new vm.Script(script);
  assert.match(adminPage,/<form id="create" method="post" action="\/managed\/admin">/);
  assert.match(adminPage,/<button id="issueButton" type="submit" disabled>/);
- const elements=new Map();const $=id=>{if(!elements.has(id))elements.set(id,{value:"",textContent:"",hidden:true,disabled:false,append(){}});return elements.get(id);};
- const calls=[];const rpc=async(path,opts)=>{calls.push({path,opts});return {ok:true,json:async()=>path.endsWith("/create")?{apiKey:"mock-key-not-real"}:path.endsWith("/list")?{users:[],disabled:false}:[]};};
- compiled.runInNewContext({document:{getElementById:$},fetch:rpc,confirm:()=>false});
+ const fakeNode=(tag)=>({tag,value:"",hidden:true,disabled:false,children:[],_text:"",set textContent(v){this._text=v;this.children=[]},get textContent(){return this._text+this.children.map(c=>c.textContent).join("")},append(...nodes){this.children.push(...nodes)}});
+ const elements=new Map();const $=id=>{if(!elements.has(id))elements.set(id,fakeNode(id));return elements.get(id);};
+ const users=[{id:"demo-id",name:"<img src=x onerror=alert(1)>",erpUser:"demo@example.test",claudeEmail:"demo@gmail.test",active:true,expires:Date.now()+86400000,policy:{mode:"inherit_erp"}},{id:"restricted",name:"Restricted demo",erpUser:"other@example.test",claudeEmail:"other@gmail.test",active:false,expires:Date.now()+86400000,policy:[{doctype:"Camp",fields:["name"],territories:["Nagaon"],allTerritories:false}]}];
+ const events=[{id:"demo-id",event:"inherited_read_allowed",at:1797415306098},{id:"admin",event:"admin_login_denied",at:1797407109205}];
+ const calls=[];const rpc=async(path,opts)=>{calls.push({path,opts});return {ok:true,json:async()=>path.endsWith("/create")?{apiKey:"mock-key-not-real"}:path.endsWith("/list")?{users,disabled:false}:events};};
+ compiled.runInNewContext({document:{getElementById:$,createElement:fakeNode},fetch:rpc,confirm:()=>false});
  assert.equal($("issueButton").disabled,false);
  Object.assign($("name"),{value:"Demo"});Object.assign($("erp"),{value:"demo@example.test"});Object.assign($("claude"),{value:"demo@gmail.com"});Object.assign($("key"),{value:"fake-key"});Object.assign($("secret"),{value:"fake-secret"});Object.assign($("policy"),{value:"[]"});Object.assign($("days"),{value:"90"});
  let blocked=false;await $("create").onsubmit({preventDefault(){blocked=true}});
  assert.equal(blocked,true);assert.ok(calls.some(r=>r.path==="/managed/admin/create"&&r.opts.method==="POST"));assert.match($("issued").textContent,/mock-key-not-real/);assert.equal($("issued").hidden,false);assert.equal($("key").value,"");assert.equal($("secret").value,"");assert.equal($("issueButton").disabled,false);
+ assert.match(adminPage,/\.audit-scroll\{max-height:360px/);assert.match(adminPage,/\.audit-scroll th\{position:sticky/);assert.match(adminPage,/<tbody id="audit">/);
+ assert.equal($("users").children.length,2);assert.match($("users").textContent,/Inherit ERP/);assert.match($("users").textContent,/Camp/);assert.match($("users").textContent,/Nagaon/);assert.match($("users").textContent,/Suspended/);
+ assert.equal($("audit").children.length,2);assert.equal($("auditCount").textContent,"2 events");assert.match($("audit").textContent,/Inherited ERP readAllowed/);assert.match($("audit").textContent,/AdministratorAdmin sign-inDenied/);assert.match($("audit").textContent,/<img src=x onerror=alert\(1\)>/);assert.doesNotMatch($("audit").textContent,/1797415306098/);assert.equal($("audit").children[0].children[1].children.length,0);
 });
 
 import {validateManagedPolicy,isInherited,safeDoctype,metadataFields,planInherited} from "./policy.ts";
