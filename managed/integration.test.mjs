@@ -120,17 +120,22 @@ test("provisioning returns safe actionable diagnostics without exposing credenti
 test("managed privacy retains approved patient identifiers and protects unrelated identity pagination keys",async()=>{
  const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env);const original=globalThis.fetch;
- const identity="synthetic@example.test";let recordCalls=0;
+ const identity="synthetic@example.test";let recordCalls=0,rangedCalls=0;
  globalThis.fetch=async(url,opts)=>{
    const u=new URL(url);assert.equal(opts.method,"GET");
    if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
-   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:"Patient",fields:[{fieldname:"status",fieldtype:"Select"},{fieldname:"patient_name",fieldtype:"Data"},{fieldname:"mrd_id",fieldtype:"Data"},{fieldname:"custom_mobile",label:"Phone",fieldtype:"Data"},{fieldname:"reference",fieldtype:"Data"}]}]});
+   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:"Patient",fields:[{fieldname:"status",fieldtype:"Select"},{fieldname:"posting_date",fieldtype:"Date"},{fieldname:"base_grand_total",fieldtype:"Currency"},{fieldname:"patient_name",fieldtype:"Data"},{fieldname:"mrd_id",fieldtype:"Data"},{fieldname:"custom_mobile",label:"Phone",fieldtype:"Data"},{fieldname:"reference",fieldtype:"Data"}]}]});
+   if(u.pathname.endsWith("frappe.client.get_list")){
+     assert.equal(u.searchParams.get("doctype"),"Patient");const aggFields=JSON.parse(u.searchParams.get("fields"));assert.ok(aggFields[1]==="sum(base_grand_total) as total"||aggFields[1]==="count(name) as total");assert.equal(aggFields[0],"status");assert.equal(u.searchParams.get("group_by"),"status");
+     assert.deepEqual(JSON.parse(u.searchParams.get("filters")), [["posting_date",">=","2026-12-01"],["posting_date","<","2026-12-08"]]);
+     return Response.json({message:[{status:"Active",total:aggFields[1].startsWith("count")?42:1500,secret:identity}]});
+   }
    if(u.pathname==="/api/resource/Patient"){
      const requested=JSON.parse(u.searchParams.get("fields"));
      if(requested.includes("count(name) as total"))return Response.json({data:[{total:1234567,unapproved:identity}]});
      assert.ok(!requested.includes("custom_mobile"));
      if(requested.length>1)recordCalls++;
-     const second=JSON.parse(u.searchParams.get("filters")||"[]").some(f=>f[0]==="name"&&f[1]===">"&&f[2]===identity);
+     const predicates=JSON.parse(u.searchParams.get("filters")||"[]");const second=predicates.some(f=>f[0]==="name"&&f[1]===">"&&f[2]===identity);if(predicates.some(f=>f[0]==="posting_date")){assert.deepEqual(predicates,[["posting_date",">=","2026-12-01"],["posting_date","<","2026-12-08"]]);rangedCalls++;}
      return Response.json({data:[{name:second?"SYNTHETIC-SECOND":identity,status:"Active",patient_name:"Synthetic Patient",mrd_id:"MRD-DEMO",reference:"0000 0000 0000",custom_mobile:"0000000000"}]});
    }throw Error("Unexpected ERP endpoint");
  };
@@ -144,7 +149,7 @@ test("managed privacy retains approved patient identifiers and protects unrelate
    const q={doctype:"Patient",fields:["name","status","patient_name","mrd_id","reference"],limit:1};
    const r=await call("/inherited/read",q,apiKey);assert.equal(r.status,200);const page=await r.json();
    assert.deepEqual(page.records,[{name:"[REDACTED]",status:"Active",patient_name:"Synthetic Patient",mrd_id:"MRD-DEMO",reference:"[REDACTED]"}]);
-   assert.equal(page.next_after_name,null);assert.ok(page.next_cursor);assert.ok(!JSON.stringify(page).includes(identity));
+   assert.equal(page.next_after_name,undefined);assert.ok(page.next_cursor);assert.ok(!JSON.stringify(page).includes(identity));
    const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);const nextPage=await next.json();assert.equal(nextPage.records[0].name,"SYNTHETIC-SECOND");
    assert.equal((await call("/inherited/read",{...q,cursor:"invalid.token"},apiKey)).status,403);
    const count=await call("/inherited/count",{doctype:"Patient",all_time:true},apiKey);assert.equal(count.status,200);const aggregate=await count.json();assert.equal(aggregate.total,1234567);assert.ok(!JSON.stringify(aggregate).includes(identity));assert.equal(aggregate.records,undefined);
@@ -152,5 +157,11 @@ test("managed privacy retains approved patient identifiers and protects unrelate
    assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08",equals:[["custom_mobile","0000000000"]]},apiKey)).status,403);
    assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"},apiKey)).status,200);
    assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2027-02-01"},apiKey)).status,403);
+   const window={date_field:"posting_date",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"};
+   const ranged=await call("/inherited/read",{...q,...window},apiKey);assert.equal(ranged.status,200);assert.equal(rangedCalls,1);const rp=await ranged.json();assert.equal(rp.next_after_name,undefined);
+   assert.equal((await call("/inherited/read",{...q,cursor:rp.next_cursor},apiKey)).status,403);
+   const a=await call("/inherited/aggregate",{doctype:"Patient",metric:"sum",sum_field:"base_grand_total",group_by:"status",...window},apiKey);assert.equal(a.status,200);assert.deepEqual((await a.json()).groups,[{status:"Active",total:1500}]);const groupedCount=await call("/inherited/aggregate",{doctype:"Patient",metric:"count",group_by:"status",...window},apiKey);assert.equal(groupedCount.status,200);assert.deepEqual((await groupedCount.json()).groups,[{status:"Active",total:42}]);
+   assert.equal((await call("/inherited/aggregate",{doctype:"Patient",metric:"sum",sum_field:"mrd_id",group_by:"patient_name",...window},apiKey)).status,403);
+   assert.equal((await call("/inherited/read",{...q,date_field:"custom_mobile",...{date_from:window.date_from,date_to_exclusive:window.date_to_exclusive}},apiKey)).status,403);
  }finally{globalThis.fetch=original;}
 });
