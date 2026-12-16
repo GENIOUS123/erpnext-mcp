@@ -28,7 +28,7 @@ const loginEnabled=(env:Env)=>adminLoginIssue(env)===null;
 const sessionCookie=(token:string,maxAge=SESSION_SECONDS)=>SESSION_COOKIE+"="+token+"; Path=/managed/admin; Max-Age="+maxAge+"; Secure; HttpOnly; SameSite=Strict";
 const sessionToken=(req:Request)=>{const match=(req.headers.get("Cookie")||"").split(";").map(s=>s.trim()).filter(s=>s.startsWith(SESSION_COOKIE+"="));const v=match.length===1?match[0].slice(SESSION_COOKIE.length+1):"";return /^[a-f0-9]{64}$/.test(v)?v:"";};
 const sessionProof=(env:Env,token:string)=>digest(JSON.stringify([token,env.MANAGED_ADMIN_USERNAME,env.MANAGED_ADMIN_PASSWORD]));
-const adminHtml=(html:string,status=200)=>new Response(html,{status,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'self';frame-ancestors 'none';base-uri 'none';form-action 'self'","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"}});
+const adminHtml=(html:string,status=200)=>new Response(html,{status,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'self';frame-ancestors 'none';base-uri 'none';form-action 'self'","Referrer-Policy":"same-origin","X-Content-Type-Options":"nosniff"}});
 const adminRedirect=(location:string,cookie?:string)=>new Response(null,{status:303,headers:{Location:location,"Cache-Control":"no-store",...(cookie?{"Set-Cookie":cookie}:{})}});
 const accountView=({encrypted,hash,...visible}:Account)=>visible;
 const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
@@ -151,7 +151,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1-admin-diagnostic",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1-admin-form-fix",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
