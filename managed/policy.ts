@@ -111,7 +111,7 @@ export function metadataFields(doctype:string,result:any,filterOnly=false):strin
 // Only metadata-verified date fields and explicitly reviewed business metrics/
  // dimensions may be used in aggregate expressions. No user-supplied SQL.
 const aggregateSums=new Set(["base_grand_total","grand_total","base_net_total","net_total","base_total","total","total_qty","qty","quantity","base_rounded_total","rounded_total","outstanding_amount","paid_amount","base_paid_amount","amount","base_amount"]);
-const aggregateGroups=new Set(["status","workflow_state","territory","company","branch","department","camp_type","procedure","procedure_template","posting_date","date","docstatus","item_code","item_group","payment_method","mode_of_payment"]);
+const aggregateGroups=new Set(["status","workflow_state","territory","company","branch","department","business_unit","invoice_for","camp_type","procedure","procedure_template","posting_date","date","docstatus","item_code","item_group","payment_method","mode_of_payment"]);
 export function analyticsFields(doctype:string,result:any){
  const allowed=metadataFields(doctype,result,true);
  const doc=result.docs.find((d:any)=>d?.name===doctype&&Array.isArray(d.fields));
