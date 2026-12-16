@@ -6,7 +6,7 @@ No existing OAuth routes, KV, GitHub app, grant, personal secret or ERP
 server script is changed. The managed configuration has no production route.
 
 ## Pilot scope
-- Admin: Cloudflare Access application scoped to /managed/admin and
+- Admin: explicit environment-configured password login (see below), or Cloudflare Access application scoped to /managed/admin and
   /managed/admin/* on a new staging host, signed JWT verification and one
   explicit admin email. Never put Cloudflare Access in front of the MCP route.
 - Independently generated 256-bit API keys, only a SHA-256 digest stored,
@@ -74,3 +74,47 @@ npx wrangler deploy --config managed/wrangler.jsonc --dry-run
    A dedicated managed subdomain is preferred over modifying an existing
    custom domain. Rollback: disable only managed service or remove its new
    route. Do not change personal Worker deployments.
+
+
+## Administrator username/password login (optional)
+
+On the **separate managed Worker only**, the root page redirects to
+`/managed/admin`. With password authentication selected, an unauthenticated
+administrator is redirected to `/managed/admin/login`. The original personal
+Worker and its root / OAuth configuration are not changed.
+
+For local development, copy `managed/.env.example` to `managed/.env` (the
+same directory as the managed Wrangler configuration). Set:
+```dotenv
+MANAGED_ADMIN_AUTH_MODE=password
+MANAGED_ADMIN_USERNAME=admin
+MANAGED_ADMIN_PASSWORD=<a unique randomly generated password, at least 16 characters>
+MANAGED_PUBLIC_ORIGIN=http://localhost:8787
+MANAGED_ENCRYPTION_KEY=<random 32-byte base64 key>
+```
+Use either .env or .dev.vars, not both. Actual files are Git-ignored.
+Run `npx wrangler dev --config managed/wrangler.jsonc`.
+
+For the deployed managed Worker, use Cloudflare Dashboard environment
+variables or Wrangler secrets for the mode, username and public HTTPS origin.
+**Use a Worker secret for the password and encryption key.** A local .env is
+not automatically a production binding. For example, after authorization,
+```sh
+npx wrangler secret put MANAGED_ADMIN_PASSWORD --config managed/wrangler.jsonc
+npx wrangler secret put MANAGED_ENCRYPTION_KEY --config managed/wrangler.jsonc
+```
+Set MANAGED_ADMIN_AUTH_MODE=password explicitly; leave it unset or set it
+to access to retain the Cloudflare Access-only configuration. Misconfigured
+or unknown modes fail closed. Do not configure both as interchangeable
+fallback authentication mechanisms. Always use HTTPS in production.
+If Access is configured upstream on the same paths, it may prompt first.
+
+Password login allows one eight-hour session at a time, with a random opaque
+session token stored only as a proof in the Durable Object, Secure/HttpOnly/
+SameSite=Strict cookie, same-origin form submission, rate limiting (10
+attempts per five-minute global window), logout and revalidation on every
+admin request. A password/username change invalidates the previous session
+when new secret bindings take effect. The browser session cannot authenticate
+MCP tool requests. Keep this login separate from ERC employee credentials
+and personal OAuth. Restrict the admin origin and use network access
+protection/MFA for production where feasible.

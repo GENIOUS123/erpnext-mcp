@@ -1,8 +1,8 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
-import {ManagedStore} from "./.integration-bundle.mjs";
+import worker, {ManagedStore} from "./.integration-bundle.mjs";
 const clone=x=>x===undefined?undefined:structuredClone(x);
-function storage(){const m=new Map();const db={get:async k=>clone(m.get(k)),put:async(k,v)=>m.set(k,clone(v)),list:async opts=>new Map([...m].filter(([k])=>k.startsWith(opts.prefix)).slice(0,opts.limit).map(([k,v])=>[k,clone(v)])),transaction:async fn=>fn(db)};return {db,m};}
+function storage(){const m=new Map();const db={get:async k=>clone(m.get(k)),put:async(k,v)=>m.set(k,clone(v)),delete:async k=>m.delete(k),list:async opts=>new Map([...m].filter(([k])=>k.startsWith(opts.prefix)).slice(0,opts.limit).map(([k,v])=>[k,clone(v)])),transaction:async fn=>fn(db)};return {db,m};}
 test("managed end-to-end with mocked ERP: provisioning, isolation, revocation, scope, no credential disclosure",async()=>{
  const {db,m}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const s=new ManagedStore({storage:db},env);const original=globalThis.fetch;let outOfScope=false,expected="pilot@example.test",erpCalls=0;
@@ -26,4 +26,37 @@ test("managed end-to-end with mocked ERP: provisioning, isolation, revocation, s
   await call("/admin/disable",{disabled:true});assert.equal((await call("/auth",undefined,rotated.apiKey)).status,401);
   assert.equal((await call("/write",{},rotated.apiKey)).status,401);
  }finally{globalThis.fetch=original}
+});
+
+test("managed admin login: missing config, protected page, origin, session cookie, rotation, logout and rate limit",async()=>{
+ const {db,m}=storage();const origin="https://managed.example.test";
+ const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ADMIN_AUTH_MODE:"password",MANAGED_ADMIN_USERNAME:"admin",MANAGED_ADMIN_PASSWORD:"unit-test-only-strong-password-123"};
+ const store=new ManagedStore({storage:db},env);
+ env.MANAGED_STORE={idFromName:x=>x,get:()=>({fetch:(input,init)=>store.fetch(new Request(input,init))})};
+ const request=(path,init={})=>worker.fetch(new Request(origin+path,init),env);
+ const login=(password=env.MANAGED_ADMIN_PASSWORD,requestOrigin=origin)=>request("/managed/admin/login",{method:"POST",headers:{Origin:requestOrigin,"Content-Type":"application/x-www-form-urlencoded"},body:new URLSearchParams({username:"admin",password})});
+ assert.equal((await request("/")).headers.get("Location"),"/managed/admin");
+ assert.equal((await request("/managed/admin")).headers.get("Location"),"/managed/admin/login");
+ assert.equal((await request("/managed/admin/list")).status,401);
+ assert.equal((await request("/mcp")).status,404);
+ assert.equal((await request("/managed/mcp")).status,401);
+ assert.match(await (await request("/managed/admin/login")).text(),/Sign in/);
+ assert.equal((await login(env.MANAGED_ADMIN_PASSWORD,"https://attacker.example.test")).status,401);
+ assert.equal((await login("invalid")).status,401);
+ const logged=await login();assert.equal(logged.status,303);
+ const setCookie=logged.headers.get("Set-Cookie");assert.match(setCookie,/Secure; HttpOnly; SameSite=Strict/);
+ const cookie=setCookie.split(";")[0];assert.equal((await request("/managed/admin",{headers:{Cookie:cookie}})).status,200);
+ assert.equal((await request("/managed/admin/list",{headers:{Cookie:cookie}})).status,200);
+ assert.equal((await request("/managed/admin/disable",{method:"POST",headers:{Cookie:cookie,Origin:"https://other.example.test","Content-Type":"application/json"},body:'{"disabled":true}'})).status,404);
+ assert.equal((await request("/managed/mcp",{headers:{Cookie:cookie}})).status,401);
+ const session=await db.get("admin:session");await db.put("admin:session",{...session,expires:Date.now()-1});
+ assert.equal((await request("/managed/admin/list",{headers:{Cookie:cookie}})).status,401);await db.put("admin:session",session);
+ const old=env.MANAGED_ADMIN_PASSWORD;env.MANAGED_ADMIN_PASSWORD="new-test-only-password-123456";
+ assert.equal((await request("/managed/admin/list",{headers:{Cookie:cookie}})).status,401);env.MANAGED_ADMIN_PASSWORD=old;
+ const logout=await request("/managed/admin/logout",{method:"POST",headers:{Cookie:cookie,Origin:origin}});assert.equal(logout.status,303);assert.match(logout.headers.get("Set-Cookie"),/Max-Age=0/);
+ assert.equal((await request("/managed/admin/list",{headers:{Cookie:cookie}})).status,401);
+ assert.ok(!JSON.stringify([...m]).includes(old));assert.ok(!JSON.stringify([...m]).includes(cookie.split("=")[1]));
+ for(let i=0;i<8;i++)assert.equal((await login("wrong")).status,401);
+ assert.equal((await login()).status,429);
+ env.MANAGED_ADMIN_PASSWORD="short";assert.equal((await request("/managed/admin/login")).status,503);
 });
