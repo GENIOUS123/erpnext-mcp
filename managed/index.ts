@@ -1,6 +1,6 @@
 import {McpServer,createMcpHandler} from "@modelcontextprotocol/server";
 import {z} from "zod";
-import {catalog,validateManagedPolicy,plan,isInherited,safeDoctype,metadataFields,planInherited,type ManagedPolicy} from "./policy";
+import {catalog,validateManagedPolicy,plan,isInherited,safeDoctype,metadataFields,planInherited,privacyPolicyId,projectPrivateRecord,safeAgentName,sensitiveValue,type ManagedPolicy} from "./policy";
 import {adminIdentity,digest,equal,parseKey,randomHex,seal,open} from "./security";
 import {adminPage,loginPage} from "./ui";
 interface Env {
@@ -60,8 +60,16 @@ async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={
   }finally{clearTimeout(timer);}
 }
 async function verifyUser(env:Env,creds:Cred,user:string){const r=await erp(env,creds,"/api/method/frappe.auth.get_logged_user");if(r.message!==user)throw Error("ERP credentials do not match the selected user");}
-const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),limit:z.number().int().min(1).max(100).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
+const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),cursor:z.string().min(1).max(2048).optional(),limit:z.number().int().min(1).max(100).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
 const schemaInput=z.object({doctype:z.string().min(1).max(80)}).strict();
+const countInput=z.object({doctype:z.string().min(1).max(80),all_time:z.boolean().default(false),date_from:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),date_to_exclusive:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
+function countDateFilters(v:z.infer<typeof countInput>):unknown[][]{
+ if(v.all_time){if(v.date_from||v.date_to_exclusive||v.equals.length)throw Error("All-time count must be unfiltered");return [];}
+ if(!v.date_from||!v.date_to_exclusive)throw Error("Explicit all_time or date range required");
+ const a=Date.parse(v.date_from+"T00:00:00Z"),b=Date.parse(v.date_to_exclusive+"T00:00:00Z");
+ if(!Number.isFinite(a)||!Number.isFinite(b)||new Date(a).toISOString().slice(0,10)!==v.date_from||new Date(b).toISOString().slice(0,10)!==v.date_to_exclusive||b<=a||b-a>31*86400000)throw Error("Count date range must be 1 to 31 days");
+ return [["creation",">=",v.date_from],["creation","<",v.date_to_exclusive]];
+}
 async function inheritedMetadata(env:Env,creds:Cred,doctype:string) {
   safeDoctype(doctype);
   // First check actual ERP read permission for the requested DocType. Never
@@ -76,6 +84,7 @@ function out(v:unknown){return {content:[{type:"text" as const,text:JSON.stringi
 export class ManagedStore {
  constructor(private state:DurableObjectState,private env:Env){}
  private inFlight=0;
+ private countInFlight=false;
  private async authorized(header:string|null):Promise<Account|null>{
    const k=parseKey(header);if(!k)return null;const a=await this.state.storage.get<Account>("u:"+k.id);
    if(!a||!a.active||a.expires<=Date.now()||!equal(a.hash,await digest(k.secret))||await this.state.storage.get("disabled"))return null;return a;
@@ -169,10 +178,11 @@ export class ManagedStore {
     }
     const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
     if(path==="/auth")return json({ok:true});
-    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,record_max_bytes:150000},scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
-    if(!["/read","/inherited/read","/inherited/schema"].includes(path))return json({error:"Not found"},404);
+    if(path==="/capabilities")return json({readOnly:true,policy:isInherited(a.policy)?a.policy:a.policy.map(r=>({...r,territories:r.territories.map(t=>sensitiveValue(t)?"[REDACTED]":t)})),privacy_policy:privacyPolicyId,privacy_enforced:true,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,record_max_bytes:150000},scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(!["/read","/inherited/read","/inherited/schema","/inherited/count"].includes(path))return json({error:"Not found"},404);
     if(this.inFlight>=4)return json({error:"Managed concurrency limit reached. Run fewer simultaneous calls and retry.",code:"concurrency_limit",retry_after_seconds:3},429);
-    this.inFlight++;
+    if(path==="/inherited/count"&&this.countInFlight)return json({error:"Only one managed count can run at a time. Retry shortly.",code:"count_concurrency_limit",retry_after_seconds:3},429);
+    this.inFlight++;if(path==="/inherited/count")this.countInFlight=true;
     try{
       if(!await this.budget(a.id))return json({error:"Managed per-user rate limit reached (40 reads per minute). Wait before retrying.",code:"user_rate_limit",retry_after_seconds:60-Math.floor(Date.now()/1000)%60},429);
       if(path!=="/read"){
@@ -182,14 +192,35 @@ export class ManagedStore {
         let result:unknown;
         if(path==="/inherited/schema"){
           const v=schemaInput.parse(await req.json());const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
-          result={doctype:v.doctype,fields,filterable_fields:filterable,readOnly:true,note:"Actual field and row read permissions remain enforced by ERPNext"};
+          result={doctype:v.doctype,fields,filterable_fields:filterable,readOnly:true,privacy_policy:privacyPolicyId,note:"Actual ERP permissions remain enforced; personal fields are excluded, sensitive values redacted, and identity record names masked."};
+        }else if(path==="/inherited/count"){
+          const v=countInput.parse(await req.json()),dates=countDateFilters(v);
+          const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
+          const q=planInherited({doctype:v.doctype,fields:["name"],equals:v.equals},fields,filterable);
+          // Count only, using the user's permission-aware REST API. The ERP
+          // primary key is used internally; no record identifiers are returned.
+          const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(v.doctype),{fields:'["count(name) as total"]',filters:JSON.stringify([...dates,...q.filters]),limit_page_length:"1",limit_start:"0",order_by:""},150000,"record_count");
+          const value=r?.data?.[0]?.total;
+          const total=typeof value==="number"?value:typeof value==="string"&&/^\d+$/.test(value)?Number(value):NaN;
+          if(!Array.isArray(r.data)||r.data.length!==1||!Number.isSafeInteger(total)||total<0)throw Error("Invalid ERP count result");
+          result={doctype:v.doctype,total,all_time:v.all_time,date_from:v.date_from??null,date_to_exclusive:v.date_to_exclusive??null,readOnly:true,permission_enforced_by:"ERPNext",privacy_policy:privacyPolicyId};
         }else{
-          const v=inheritedInput.parse(await req.json());const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
-          const q=planInherited(v,fields,filterable);
+          const v=inheritedInput.parse(await req.json());
+          if(v.name&&!safeAgentName(v.doctype,v.name)||v.after_name&&!safeAgentName(v.doctype,v.after_name)||v.cursor&&(v.after_name||v.name))throw Error("Sensitive identifier or conflicting cursor");
+          let after_name=v.after_name;
+          if(v.cursor){
+            const c=await open(this.env.MANAGED_ENCRYPTION_KEY,"cursor:"+a.id,v.cursor);
+            if(!c||c.doctype!==v.doctype||c.revision!==a.revision||c.expires<=Date.now()||typeof c.after_name!=="string")throw Error("Invalid cursor");
+            after_name=c.after_name;
+          }
+          const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
+          const q=planInherited({...v,after_name},fields,filterable);
           const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(q.doctype),{fields:JSON.stringify(q.fetchFields),filters:JSON.stringify(q.filters),limit_page_length:String(q.limit),limit_start:"0",order_by:"name asc"},150000,"record_list");
           if(!Array.isArray(r.data)||r.data.length>q.limit||r.data.some((row:any)=>!row||typeof row.name!=="string"||(v.name&&row.name!==v.name)))throw Error("Invalid ERP response");
-          const records=r.data.map((row:Record<string,unknown>)=>Object.fromEntries(q.fields.filter(f=>Object.hasOwn(row,f)&&(row[f]===null||["string","number","boolean"].includes(typeof row[f]))).map(f=>[f,row[f]])));
-          result={doctype:q.doctype,records,count_returned:records.length,next_after_name:!v.name&&records.length===q.limit?r.data.at(-1)?.name:null,readOnly:true,permission_enforced_by:"ERPNext",scope:"Current ERP user permissions; protected fields excluded"};
+          const records=r.data.map((row:Record<string,unknown>)=>projectPrivateRecord(q.doctype,q.fields,row));
+          const last=!v.name&&records.length===q.limit?r.data.at(-1)?.name:null;
+          const next_cursor=typeof last==="string"?await seal(this.env.MANAGED_ENCRYPTION_KEY,"cursor:"+a.id,{doctype:q.doctype,revision:a.revision,expires:Date.now()+900000,after_name:last}):null;
+          result={doctype:q.doctype,records,count_returned:records.length,next_cursor,next_after_name:typeof last==="string"&&safeAgentName(q.doctype,last)?last:null,readOnly:true,permission_enforced_by:"ERPNext",privacy_policy:privacyPolicyId,scope:"Current ERP user permissions; personal fields excluded and sensitive values redacted"};
         }
         const current=await this.authorized(req.headers.get("Authorization"));if(!current||current.revision!==a.revision)throw Error("Access changed");
         await this.audit("inherited_read_allowed",a.id);
@@ -208,7 +239,7 @@ export class ManagedStore {
       const updated=await this.authorized(req.headers.get("Authorization"));
       if(!updated||updated.revision!==a.revision)throw Error("Access changed");
       // Explicit response projection; never return upstream error/body or extra fields.
-      const records=r.data.map((row:Record<string,unknown>)=>Object.fromEntries(q.fields.filter(f=>Object.hasOwn(row,f)).map(f=>[f,row[f]])));
+      const records=r.data.map((row:Record<string,unknown>)=>projectPrivateRecord(v.doctype,q.fields,row));
       await this.audit("read_allowed",a.id);
       await this.state.storage.transaction(async tx=>{const current=await tx.get<Account>("u:"+a.id);if(current?.revision===a.revision){current.lastUsed=Date.now();await tx.put("u:"+a.id,current);}});
       const final=await this.authorized(req.headers.get("Authorization"));if(!final||final.revision!==a.revision)throw Error("Access changed");
@@ -218,11 +249,11 @@ export class ManagedStore {
       if(e instanceof ErpHttpError)return json({error:e.status===401||e.status===403?"ERP rejected the current user's request. Check their actual ERP permissions.":"ERP request failed (HTTP "+e.status+").",code:"erp_http_error",stage:e.stage,erp_status:e.status},e.status===401||e.status===403?403:502);
       if(e instanceof ErpConnectionError)return json({error:e.code==="erp_response_too_large"?(e.stage==="doctype_metadata"?"ERP DocType metadata exceeds the 2 MiB limit.":"ERP record response exceeds 150 KB. Retry with fewer fields or rows."):"ERP connection or response failed.",code:e.code,stage:e.stage},502);
       return json({error:"Read rejected by managed policy, unsupported fields or invalid input.",code:"managed_policy_or_input"},403);
-    }finally{this.inFlight--;}
+    }finally{this.inFlight--;if(path==="/inherited/count")this.countInFlight=false;}
    }catch{return json({error:"Request rejected. Check configuration, credentials and policy."},400);}
  }
 }
-const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record","erp_describe_doctype","erp_list_records"];
+const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record","erp_describe_doctype","erp_list_records","erp_count_records"];
 export default {
  async fetch(req:Request,env:Env):Promise<Response>{
   try{
@@ -230,7 +261,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-large-metadata",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v3-personal-data-policy",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
@@ -275,7 +306,8 @@ export default {
       s.registerTool(TOOLS[1],{description:"Approved data coverage and restrictions",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[2],{description:"Read an exact named Camp or Pre Camp record, within approved fields and assigned territory. No arbitrary SQL, listing or writes.",inputSchema:toolInput,annotations:metadata},async(v)=>{const r=await internal("/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[3],{description:"Inherited ERP permission mode only: discover safe scalar fields for a readable ordinary DocType. No credentials, raw metadata or scripts.",inputSchema:schemaInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/schema","POST",v);return {...out(await r.json()),isError:!r.ok};});
-      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact name, cursor, or up to four equality filters; at most 100 rows (default 25, 150 KB response cap). Use the exact ERP DocType name, e.g. Camp Event Details. No SQL, write methods, linked child tables, protected data or aggregate queries.",inputSchema:inheritedInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact non-personal name, opaque next_cursor as cursor, or up to four safe equality filters; at most 100 rows (default 25, 150 KB response cap). Use the exact ERP DocType name, e.g. Camp Event Details. Personal identifiers, contact, bank and government ID fields are blocked; detected sensitive values masked. No SQL, write methods or linked child tables. Use erp_count_records for aggregate counts.",inputSchema:inheritedInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[5],{description:"Inherited mode only: permission-aware count of ERP records with no identifiers returned. Set all_time=true for an unfiltered total, or provide a 1–31 day creation date range and optional approved non-personal equality filters. No row data, arbitrary SQL, or writes.",inputSchema:countInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/count","POST",v);return {...out(await r.json()),isError:!r.ok};});
       return s;
    });
    return handler.fetch(req);
