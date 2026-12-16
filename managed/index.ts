@@ -1,6 +1,6 @@
 import {McpServer,createMcpHandler} from "@modelcontextprotocol/server";
 import {z} from "zod";
-import {catalog,validatePolicy,plan,type Policy} from "./policy";
+import {catalog,validateManagedPolicy,plan,isInherited,safeDoctype,metadataFields,planInherited,type ManagedPolicy} from "./policy";
 import {adminIdentity,digest,equal,parseKey,randomHex,seal,open} from "./security";
 import {adminPage,loginPage} from "./ui";
 interface Env {
@@ -10,7 +10,7 @@ interface Env {
  MANAGED_ADMIN_AUTH_MODE?:string; MANAGED_ADMIN_USERNAME?:string; MANAGED_ADMIN_PASSWORD?:string;
 }
 type Cred={key:string;secret:string};
-type Account={id:string;name:string;erpUser:string;claudeEmail:string;encrypted:string;policy:Policy;active:boolean;hash:string;expires:number;revision:number;lastUsed?:number};
+type Account={id:string;name:string;erpUser:string;claudeEmail:string;encrypted:string;policy:ManagedPolicy;active:boolean;hash:string;expires:number;revision:number;lastUsed?:number};
 const json=(data:unknown,status=200)=>Response.json(data,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
 const deny=()=>json({error:"Unauthorized or inactive key"},401);
 const SESSION_COOKIE="__Secure-erc-managed-admin";
@@ -46,6 +46,17 @@ async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={
   return JSON.parse(new TextDecoder().decode(bytes));
 }
 async function verifyUser(env:Env,creds:Cred,user:string){const r=await erp(env,creds,"/api/method/frappe.auth.get_logged_user");if(r.message!==user)throw Error("ERP credentials do not match the selected user");}
+const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),limit:z.number().int().min(1).max(25).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
+const schemaInput=z.object({doctype:z.string().min(1).max(80)}).strict();
+async function inheritedMetadata(env:Env,creds:Cred,doctype:string) {
+  safeDoctype(doctype);
+  // First check actual ERP read permission for the requested DocType. Never
+  // hand out metadata from a DocType whose records cannot be listed by this user.
+  const probe=await erp(env,creds,"/api/resource/"+encodeURIComponent(doctype),{fields:'["name"]',limit_page_length:"1",limit_start:"0",order_by:"name asc"});
+  if(!Array.isArray(probe.data)||probe.data.length>1)throw Error("Read permission could not be verified");
+  const meta=await erp(env,creds,"/api/method/frappe.desk.form.load.getdoctype",{doctype});
+  return {fields:metadataFields(doctype,meta),filterable:metadataFields(doctype,meta,true)};
+}
 const toolInput=z.object({doctype:z.enum(["Camp","Pre Camp"]),name:z.string().min(1).max(140),fields:z.array(z.string()).min(1).max(8)}).strict();
 function out(v:unknown){return {content:[{type:"text" as const,text:JSON.stringify(v)}]};}
 export class ManagedStore {
@@ -95,7 +106,7 @@ export class ManagedStore {
     if(path==="/admin/audit"){const entries=await this.state.storage.list({prefix:"a:",reverse:true,limit:100});return json([...entries.values()]);}
     if(path==="/admin/disable"){const v=z.object({disabled:z.boolean()}).strict().parse(await req.json());await this.state.storage.put("disabled",v.disabled);await this.audit(v.disabled?"shutdown":"resume","all");return json({ok:true});}
     if(path==="/admin/create"){
-      const v=registration.parse(await req.json()),policy=validatePolicy(v.policy);
+      const v=registration.parse(await req.json()),policy=validateManagedPolicy(v.policy);
       await verifyUser(this.env,v.credentials,v.erpUser);
       const id=randomHex(16),secret=randomHex(32);
       const a:Account={id,name:v.name,erpUser:v.erpUser,claudeEmail:v.claudeEmail,policy,active:true,encrypted:await seal(this.env.MANAGED_ENCRYPTION_KEY,id,v.credentials),hash:await digest(secret),expires:Date.now()+v.days*86400000,revision:1};
@@ -108,7 +119,7 @@ export class ManagedStore {
       let apiKey:string|undefined;
       const revision=a.revision;
       if(v.action==="credentials"){if(!v.credentials)throw Error("Credentials required");await verifyUser(this.env,v.credentials,a.erpUser);a.encrypted=await seal(this.env.MANAGED_ENCRYPTION_KEY,a.id,v.credentials);}
-      if(v.action==="policy")a.policy=validatePolicy(v.policy);
+      if(v.action==="policy")a.policy=validateManagedPolicy(v.policy);
       if(v.action==="suspend")a.active=false;
       if(v.action==="resume")a.active=true;
       if(v.action==="rotate"){if(!v.days)throw Error("Validity required");const s=randomHex(32);a.hash=await digest(s);a.expires=Date.now()+v.days*86400000;apiKey="erc_mcp_"+a.id+"."+s;}
@@ -118,12 +129,35 @@ export class ManagedStore {
     }
     const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
     if(path==="/auth")return json({ok:true});
-    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,scope:"Only approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
-    if(path!=="/read")return json({error:"Not found"},404);
+    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(!["/read","/inherited/read","/inherited/schema"].includes(path))return json({error:"Not found"},404);
     if(this.inFlight>=2)return json({error:"Managed request limit reached"},429);
     this.inFlight++;
     try{
       if(!await this.budget(a.id))return json({error:"Managed request limit reached"},429);
+      if(path!=="/read"){
+        if(!isInherited(a.policy))throw Error("Inherited permission mode not enabled");
+        const creds=credential.parse(await open(this.env.MANAGED_ENCRYPTION_KEY,a.id,a.encrypted));
+        await verifyUser(this.env,creds,a.erpUser);
+        let result:unknown;
+        if(path==="/inherited/schema"){
+          const v=schemaInput.parse(await req.json());const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
+          result={doctype:v.doctype,fields,filterable_fields:filterable,readOnly:true,note:"Actual field and row read permissions remain enforced by ERPNext"};
+        }else{
+          const v=inheritedInput.parse(await req.json());const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
+          const q=planInherited(v,fields,filterable);
+          const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(q.doctype),{fields:JSON.stringify(q.fetchFields),filters:JSON.stringify(q.filters),limit_page_length:String(q.limit),limit_start:"0",order_by:"name asc"});
+          if(!Array.isArray(r.data)||r.data.length>q.limit||r.data.some((row:any)=>!row||typeof row.name!=="string"||(v.name&&row.name!==v.name)))throw Error("Invalid ERP response");
+          const records=r.data.map((row:Record<string,unknown>)=>Object.fromEntries(q.fields.filter(f=>Object.hasOwn(row,f)&&(row[f]===null||["string","number","boolean"].includes(typeof row[f]))).map(f=>[f,row[f]])));
+          result={doctype:q.doctype,records,count_returned:records.length,next_after_name:!v.name&&records.length===q.limit?r.data.at(-1)?.name:null,readOnly:true,permission_enforced_by:"ERPNext",scope:"Current ERP user permissions; protected fields excluded"};
+        }
+        const current=await this.authorized(req.headers.get("Authorization"));if(!current||current.revision!==a.revision)throw Error("Access changed");
+        await this.audit("inherited_read_allowed",a.id);
+        await this.state.storage.transaction(async tx=>{const current=await tx.get<Account>("u:"+a.id);if(current?.revision===a.revision){current.lastUsed=Date.now();await tx.put("u:"+a.id,current);}});
+        const final=await this.authorized(req.headers.get("Authorization"));if(!final||final.revision!==a.revision)throw Error("Access changed");
+        return json(result);
+      }
+      if(isInherited(a.policy))throw Error("Use generic read-only tools for inherited mode");
       const v=toolInput.parse(await req.json());const q=plan(a.policy,v.doctype,v.fields,v.name);
       const creds=credential.parse(await open(this.env.MANAGED_ENCRYPTION_KEY,a.id,a.encrypted));
       await verifyUser(this.env,creds,a.erpUser);
@@ -143,7 +177,7 @@ export class ManagedStore {
    }catch{return json({error:"Request rejected. Check configuration, credentials and policy."},400);}
  }
 }
-const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record"];
+const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record","erp_describe_doctype","erp_list_records"];
 export default {
  async fetch(req:Request,env:Env):Promise<Response>{
   try{
@@ -151,7 +185,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1-dashboard-fix",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-inherited-readonly",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
@@ -195,6 +229,8 @@ export default {
       s.registerTool(TOOLS[0],{description:"Managed connection status",inputSchema:z.object({}),annotations:metadata},async()=>out({authenticated:true,readOnly:true}));
       s.registerTool(TOOLS[1],{description:"Approved data coverage and restrictions",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[2],{description:"Read an exact named Camp or Pre Camp record, within approved fields and assigned territory. No arbitrary SQL, listing or writes.",inputSchema:toolInput,annotations:metadata},async(v)=>{const r=await internal("/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[3],{description:"Inherited ERP permission mode only: discover safe scalar fields for a readable ordinary DocType. No credentials, raw metadata or scripts.",inputSchema:schemaInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/schema","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact name, cursor, or up to four equality filters; at most 25 rows. No SQL, write methods, linked child tables, protected data or aggregate queries.",inputSchema:inheritedInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
       return s;
    });
    return handler.fetch(req);
