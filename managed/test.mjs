@@ -45,7 +45,7 @@ test("inheritance is opt-in and denies protected names/fields",()=>{
 
 import {privateField,projectPrivateRecord,sensitiveValue,safeField,safeAgentName} from "./policy.ts";
 test("mandatory privacy policy excludes sensitive fields, labels, options and identity links",()=>{
-  const blocked=["phone","mobile_no","custom_Aadhaar_Number","adhar","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","patient_name","full_name","date_of_birth","patient_id","address_line1","remarks","description"];
+  const blocked=["phone","mobile_no","custom_Aadhaar_Number","adhar","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","patient_name","full_name","date_of_birth","patient_id","patient","mrd_id","mrd_no","custom_mrd_number","mrn","uhid","address_line1","remarks","description"];
   for(const f of blocked)assert.equal(safeField(f),false,f);
   const metadata={docs:[{name:"Sales Invoice",fields:[
     ...blocked.map(fieldname=>({fieldname,fieldtype:"Data"})),
@@ -64,11 +64,11 @@ test("mandatory privacy policy excludes sensitive fields, labels, options and id
   assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],equals:[["territory","person@example.test"]]},["name","territory"]));
 });
 test("mandatory output projection masks synthetic identifiers and does not mask normal dates or business totals",()=>{
-  for(const v of ["person@example.test","+91 (000) 000-0000","0000 0000 0000","000000000000000","ABCD0123456","ABCDE0000F","person@upi","০০০০০০০০০০"])assert.equal(sensitiveValue(v),true,v);
+  for(const v of ["person@example.test","+91 (000) 000-0000","0000 0000 0000","000000000000000","ABCD0123456","ABCDE0000F","person@upi","PTNT-DEMO-123","MRD-DEMO","০০০০০০০০০০"])assert.equal(sensitiveValue(v),true,v);
   for(const v of ["CMP-12345","2026-12-16","2026-12-16 14:03:00","Nagaon"])assert.equal(sensitiveValue(v),false,v);
   const row={name:"person@example.test",status:"Approved",mobile:"0000000000",custom_reference:"0000 0000 0000",another:1234567890,base_grand_total:12345678,posting_date:"2026-12-16",unknown:{mobile:"0000000000"}};
   assert.deepEqual(projectPrivateRecord("Sales Invoice",Object.keys(row),row),{name:"[REDACTED]",status:"Approved",custom_reference:"[REDACTED]",another:"[REDACTED]",base_grand_total:12345678,posting_date:"2026-12-16"});
   assert.deepEqual(projectPrivateRecord("Patient",["name","status"],{name:"PTNT-DEMO",status:"Active"}),{name:"[REDACTED]",status:"Active"});
-  assert.equal(safeAgentName("Patient","PTNT-DEMO"),false);
+  assert.equal(safeAgentName("Patient","PTNT-DEMO"),false);assert.equal(safeDoctype("Patient Appointment"),"Patient Appointment");assert.equal(safeDoctype("Patient Encounter"),"Patient Encounter");
   assert.equal(safeAgentName("Sales Invoice","SI-DEMO"),true);
 });
