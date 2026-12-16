@@ -118,3 +118,29 @@ when new secret bindings take effect. The browser session cannot authenticate
 MCP tool requests. Keep this login separate from ERC employee credentials
 and personal OAuth. Restrict the admin origin and use network access
 protection/MFA for production where feasible.
+
+## Inherit ERP permissions (read only)
+
+Choose **Inherit ERP permissions — read only** when creating a managed account,
+or use its **inherit ERP read only** action. Confirm the expanded scope.
+The equivalent policy is `{"mode":"inherit_erp"}`. Existing restricted policies
+stay restricted and an empty policy still denies access. Changes apply on the
+next request; no key regeneration needed. The ERP credentials must belong to
+the selected user's own ERP identity, not Administrator.
+
+This mode exposes `erp_describe_doctype` and `erp_list_records`. It checks
+the user's live ERP identity, probes the ERP resource list to verify permission,
+requests authenticated ERP Desk metadata, and uses Frappe REST GET with explicit
+fields only. Standard scalar fields and ordinary DocTypes can be read subject
+to ERP roles and record/field permissions. It rejects protected security/system
+DocTypes, known secret-like fields, Password and attachment fields, hidden or
+non-scalar fields, raw metadata and arbitrary SQL or methods. Higher permission
+level fields are not accepted as equality filters. Exact name and bounded
+name-cursor listing (max 25 rows), up to four safe equality filters, no joins,
+arbitrary aggregation, Single/child table direct reads or report execution.
+Metadata or permission rejection fails closed. This is not a guarantee that
+every permitted field or DocType is supported; unusual schemas, ERP Desk metadata
+access, custom fields and protected content may be rejected. Fields with generic
+names cannot be guaranteed free of sensitive values; approve scope accordingly.
+For clinical/employee/accounting data, ensure the ERP account is explicitly
+authorized and the organization's policy permits disclosure to the AI provider.
