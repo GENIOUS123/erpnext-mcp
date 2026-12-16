@@ -1,0 +1,11 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {validatePolicy,plan} from "./policy.ts";
+import {digest,randomHex,parseKey,seal,open,adminIdentity} from "./security.ts";
+const rule={doctype:"Camp",fields:["name","territory"],territories:["Nagaon"],allTerritories:false};
+test("empty policy denies by default",()=>assert.throws(()=>plan(validatePolicy([]),"Camp",["name"],"CMP-1")));
+test("scope predicate and field allowlist",()=>{assert.deepEqual(plan(validatePolicy([rule]),"Camp",["name"],"CMP-1").filters,[["name","=","CMP-1"],["territory","in",["Nagaon"]]]);assert.throws(()=>plan([rule],"Camp",["patient"],"CMP-1"));});
+test("invalid policies rejected",()=>{for(const x of [{...rule,doctype:"Patient"},{...rule,fields:["*"]},{...rule,territories:[]},{...rule,allTerritories:true},{...rule,doctype:"__proto__"}])assert.throws(()=>validatePolicy([x]));});
+test("API key format and high entropy",async()=>{const id=randomHex(16),secret=randomHex(32);assert.notEqual(secret,randomHex(32));assert.deepEqual(parseKey("Bearer erc_mcp_"+id+"."+secret),{id,secret});assert.equal(parseKey("Bearer existing-oauth-token"),null);assert.equal((await digest(secret)).length,64);});
+test("encrypted credentials bound to user",async()=>{const key=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");const data={key:"erp_demo_key",secret:"erp_demo_secret"};const cipher=await seal(key,"id1",data);assert.ok(!cipher.includes(data.secret));assert.deepEqual(await open(key,"id1",cipher),data);await assert.rejects(()=>open(key,"id2",cipher));});
+test("admin authentication fails closed",async()=>{assert.equal(await adminIdentity(new Request("https://example.test"),"","",""),null);assert.equal(await adminIdentity(new Request("https://example.test",{headers:{"Cf-Access-Jwt-Assertion":"fake"}}),"https://test.cloudflareaccess.com","aud","admin@example.test"),null);});
