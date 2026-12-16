@@ -146,3 +146,13 @@ For clinical/employee/accounting data, ensure the ERP account is explicitly
 authorized and the organization's policy permits disclosure to the AI provider.
 
 Metadata retrieval has a separate 2 MiB response cap; only projected field names leave the Worker. Use real DocType names (e.g. Camp Event Details) in inherited mode; legacy restricted policies are unchanged. Every read still uses current ERP identity and permissions.
+
+## Mandatory privacy policy (managed-no-personal-data-v1)
+
+Privacy restrictions apply to all managed users, including inherited ERP roles and restricted Camp reads. They are not editable per user. Sensitive fieldnames, labels, field types and known identity-link targets are excluded before requesting data. Contact information, government identifiers, personal names/IDs, bank/payment credentials, addresses and free-text notes are restricted. Approved scalar values are defensively redacted when common personal identifiers are detected. Identity DocType names are masked; use the encrypted, account-bound, expiring next_cursor for pagination (pass it as cursor). Never expose raw metadata, upstream errors, credentials or personal values in logs. The existing personal Worker is outside this policy.
+
+This is data minimization and defense in depth, not a formal guarantee of anonymization: arbitrary custom fields, unusual encodings, free-form names and record combinations can evade pattern classification or enable re-identification. Review local custom fields and additional report endpoints before allowing them, and prefer explicitly approved aggregated outputs for sensitive clinical or HR analytics. The existing general-purpose ERP SQL API is not used by managed MCP.
+
+For every future managed console/API/report script, follow AGENTS.md. Do not export or print personal records or use permission-bypassing query methods.
+
+Inherited users can use erp_count_records for a permission-aware total without fetching personal values: explicitly request all_time=true for an unfiltered total, or a 1–31 day creation window with safe equality filters. The backend uses count(name) internally and returns only the number and scope. Only one count can run at once globally; the 8-second upstream timeout is not a database cancellation guarantee. Generic reports, joins, and SUM/GROUP BY are still not exposed. Future reviewed internal calculations can use protected identifiers without returning them to agents.
