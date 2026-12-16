@@ -34,17 +34,30 @@ const accountView=({encrypted,hash,...visible}:Account)=>visible;
 const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
 const registration=z.object({name:z.string().trim().min(1).max(120),erpUser:z.string().email().max(254),claudeEmail:z.string().email().max(254),credentials:credential,policy:z.unknown(),days:z.number().int().min(1).max(365)}).strict();
 class ErpHttpError extends Error {constructor(readonly status:number){super("ERP rejected request");}}
+class ErpConnectionError extends Error {constructor(readonly code:"erp_timeout"|"erp_connection_failed"|"erp_response_invalid"|"erp_response_too_large"|"erp_response_interrupted"){super(code);}}
 async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={}){
   const base=new URL(env.ERP_ORIGIN);
   if(base.origin!=="https://erp.erchms.com"||base.href!==base.origin+"/")throw Error("ERP origin not configured");
   const url=new URL(path,base);Object.entries(params).forEach(([k,v])=>url.searchParams.set(k,v));
-  const r=await fetch(url,{method:"GET",headers:{Authorization:"token "+creds.key+":"+creds.secret,Accept:"application/json"},redirect:"error",signal:AbortSignal.timeout(8000)});
-  if(!r.ok)throw new ErpHttpError(r.status);
-  if(!r.body)throw Error("Missing ERP response");
-  const reader=r.body.getReader();let total=0;const chunks:Uint8Array[]=[];
-  try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>150000)throw Error("ERP response too large");chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
-  const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
-  return JSON.parse(new TextDecoder().decode(bytes));
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),8000);
+  try{
+    // Match the working personal Worker's fetch options. The newer redirect
+    // "error" mode is not enabled under our existing compatibility date.
+    // Manual mode still refuses redirects and never forwards ERP credentials.
+    let r:Response;
+    try{r=await fetch(url.toString(),{method:"GET",headers:{Authorization:"token "+creds.key+":"+creds.secret,Accept:"application/json"},redirect:"manual",signal:controller.signal});}
+    catch{throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_connection_failed");}
+    if(!r.ok){try{await r.body?.cancel();}catch{}throw new ErpHttpError(r.status);}
+    if(!r.body)throw new ErpConnectionError("erp_response_invalid");
+    const reader=r.body.getReader();let total=0;const chunks:Uint8Array[]=[];let finished=false;
+    try{
+      while(true){const {done,value}=await reader.read();if(done){finished=true;break;}total+=value.byteLength;if(total>150000)throw new ErpConnectionError("erp_response_too_large");chunks.push(value);}
+    }catch(e){if(e instanceof ErpConnectionError)throw e;throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_response_interrupted");}
+    finally{if(!finished){try{await reader.cancel();}catch{}}reader.releaseLock();}
+    const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
+    try{return JSON.parse(new TextDecoder().decode(bytes));}catch{throw new ErpConnectionError("erp_response_invalid");}
+  }finally{clearTimeout(timer);}
 }
 async function verifyUser(env:Env,creds:Cred,user:string){const r=await erp(env,creds,"/api/method/frappe.auth.get_logged_user");if(r.message!==user)throw Error("ERP credentials do not match the selected user");}
 const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),limit:z.number().int().min(1).max(25).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
@@ -124,8 +137,13 @@ export class ManagedStore {
       try{identity=(await erp(this.env,v.credentials,"/api/method/frappe.auth.get_logged_user")).message;}
       catch(e){
         if(e instanceof ErpHttpError&&(e.status===401||e.status===403))return json({error:"ERP rejected the API credentials (HTTP "+e.status+"). Verify that the API key and API secret belong to the selected enabled ERP user.",code:"erp_auth_rejected"},400);
+        if(e instanceof ErpHttpError&&e.status>=300&&e.status<400)return json({error:"ERP returned an HTTP redirect ("+e.status+"). Redirect was refused to protect credentials. Check the ERP HTTPS endpoint and proxy or login redirects.",code:"erp_redirect"},502);
         if(e instanceof ErpHttpError)return json({error:"ERP verification failed (HTTP "+e.status+"). Check ERP availability or firewall rules.",code:"erp_http_error"},502);
-        return json({error:"Could not verify the ERP connection. Check network access, ERP availability and Cloudflare-to-ERP connectivity.",code:"erp_connection_failed"},502);
+        if(e instanceof ErpConnectionError){
+          const messages={erp_timeout:"ERP verification timed out after 8 seconds.",erp_connection_failed:"The managed Worker could not establish the ERP HTTPS connection. Check ERP availability, DNS, TLS and firewall rules.",erp_response_invalid:"ERP did not return valid JSON. Check the ERP API endpoint and any proxy or login page.",erp_response_too_large:"ERP returned an unexpectedly large verification response.",erp_response_interrupted:"The ERP connection was interrupted while reading the response."};
+          return json({error:messages[e.code],code:e.code},502);
+        }
+        return json({error:"ERP verification failed unexpectedly.",code:"erp_verification_failed"},502);
       }
       if(typeof identity!=="string"||identity==="Guest")return json({error:"ERP did not return an authenticated user. Check the selected user's API credentials.",code:"erp_identity_missing"},400);
       if(identity!==v.erpUser)return json({error:"ERP API credentials belong to a different user than the ERP email entered. Use the selected user's own API key and secret.",code:"erp_identity_mismatch"},400);
@@ -207,7 +225,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-provisioning-diagnostic",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-erp-fetch-compat",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
