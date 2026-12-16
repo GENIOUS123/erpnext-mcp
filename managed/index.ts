@@ -33,12 +33,13 @@ const adminRedirect=(location:string,cookie?:string)=>new Response(null,{status:
 const accountView=({encrypted,hash,...visible}:Account)=>visible;
 const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
 const registration=z.object({name:z.string().trim().min(1).max(120),erpUser:z.string().email().max(254),claudeEmail:z.string().email().max(254),credentials:credential,policy:z.unknown(),days:z.number().int().min(1).max(365)}).strict();
+class ErpHttpError extends Error {constructor(readonly status:number){super("ERP rejected request");}}
 async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={}){
   const base=new URL(env.ERP_ORIGIN);
   if(base.origin!=="https://erp.erchms.com"||base.href!==base.origin+"/")throw Error("ERP origin not configured");
   const url=new URL(path,base);Object.entries(params).forEach(([k,v])=>url.searchParams.set(k,v));
   const r=await fetch(url,{method:"GET",headers:{Authorization:"token "+creds.key+":"+creds.secret,Accept:"application/json"},redirect:"error",signal:AbortSignal.timeout(8000)});
-  if(!r.ok)throw Error("ERP rejected request");
+  if(!r.ok)throw new ErpHttpError(r.status);
   if(!r.body)throw Error("Missing ERP response");
   const reader=r.body.getReader();let total=0;const chunks:Uint8Array[]=[];
   try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>150000)throw Error("ERP response too large");chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
@@ -106,11 +107,32 @@ export class ManagedStore {
     if(path==="/admin/audit"){const entries=await this.state.storage.list({prefix:"a:",reverse:true,limit:100});return json([...entries.values()]);}
     if(path==="/admin/disable"){const v=z.object({disabled:z.boolean()}).strict().parse(await req.json());await this.state.storage.put("disabled",v.disabled);await this.audit(v.disabled?"shutdown":"resume","all");return json({ok:true});}
     if(path==="/admin/create"){
-      const v=registration.parse(await req.json()),policy=validateManagedPolicy(v.policy);
-      await verifyUser(this.env,v.credentials,v.erpUser);
+      const parsed=registration.safeParse(await req.json());
+      if(!parsed.success){
+        const fields=[...new Set(parsed.error.issues.map(i=>i.path[0]))];
+        return json({error:fields.includes("credentials")?"ERP API key and API secret must each contain 8–128 letters, numbers, underscores or hyphens. Do not enter the ERP password or token prefix.":"Check the full name, ERP email, Claude email and key validity (1–365 days).",code:"invalid_registration"},400);
+      }
+      const v=parsed.data;
+      let policy:ManagedPolicy;
+      try{policy=validateManagedPolicy(v.policy);}catch{return json({error:"Invalid access policy. Select Inherit ERP permissions — read only, or enter valid restricted policy JSON.",code:"invalid_policy"},400);}
+      if(await this.state.storage.get("email:"+v.erpUser.toLowerCase()))return json({error:"ERP user is already registered. Use the existing account in Managed accounts; rotate its key only if needed.",code:"duplicate_user"},409);
       const id=randomHex(16),secret=randomHex(32);
-      const a:Account={id,name:v.name,erpUser:v.erpUser,claudeEmail:v.claudeEmail,policy,active:true,encrypted:await seal(this.env.MANAGED_ENCRYPTION_KEY,id,v.credentials),hash:await digest(secret),expires:Date.now()+v.days*86400000,revision:1};
-      await this.state.storage.transaction(async tx=>{const key="email:"+v.erpUser.toLowerCase();if(await tx.get(key))throw Error("ERP user already registered");await tx.put("u:"+id,a);await tx.put(key,id);});
+      let encrypted:string;
+      try{encrypted=await seal(this.env.MANAGED_ENCRYPTION_KEY,id,v.credentials);}catch{return json({error:"Managed encryption is not configured correctly. Check MANAGED_ENCRYPTION_KEY in the deployed managed Worker's runtime secrets; it must decode from Base64 to 32 bytes. Do not replace an existing working key.",code:"encryption_unavailable"},503);}
+      try{const base=new URL(this.env.ERP_ORIGIN);if(base.origin!=="https://erp.erchms.com"||base.href!==base.origin+"/")throw Error();}catch{return json({error:"ERP_ORIGIN is missing or incorrect. Set it to https://erp.erchms.com in the managed Worker.",code:"erp_origin_invalid"},503);}
+      let identity:unknown;
+      try{identity=(await erp(this.env,v.credentials,"/api/method/frappe.auth.get_logged_user")).message;}
+      catch(e){
+        if(e instanceof ErpHttpError&&(e.status===401||e.status===403))return json({error:"ERP rejected the API credentials (HTTP "+e.status+"). Verify that the API key and API secret belong to the selected enabled ERP user.",code:"erp_auth_rejected"},400);
+        if(e instanceof ErpHttpError)return json({error:"ERP verification failed (HTTP "+e.status+"). Check ERP availability or firewall rules.",code:"erp_http_error"},502);
+        return json({error:"Could not verify the ERP connection. Check network access, ERP availability and Cloudflare-to-ERP connectivity.",code:"erp_connection_failed"},502);
+      }
+      if(typeof identity!=="string"||identity==="Guest")return json({error:"ERP did not return an authenticated user. Check the selected user's API credentials.",code:"erp_identity_missing"},400);
+      if(identity!==v.erpUser)return json({error:"ERP API credentials belong to a different user than the ERP email entered. Use the selected user's own API key and secret.",code:"erp_identity_mismatch"},400);
+      const a:Account={id,name:v.name,erpUser:v.erpUser,claudeEmail:v.claudeEmail,policy,active:true,encrypted,hash:await digest(secret),expires:Date.now()+v.days*86400000,revision:1};
+      let created:boolean;
+      try{created=await this.state.storage.transaction(async tx=>{const key="email:"+v.erpUser.toLowerCase();if(await tx.get(key))return false;await tx.put("u:"+id,a);await tx.put(key,id);return true;});}catch{return json({error:"Managed storage failed. Check the Managed accounts list before retrying.",code:"storage_failed"},503);}
+      if(!created)return json({error:"ERP user is already registered. Refresh Managed accounts.",code:"duplicate_user"},409);
       await this.audit("create",id);return json({user:accountView(a),apiKey:"erc_mcp_"+id+"."+secret});
     }
     if(path==="/admin/change"){
@@ -185,7 +207,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-inherited-readonly",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-provisioning-diagnostic",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
