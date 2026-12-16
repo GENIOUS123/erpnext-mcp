@@ -108,6 +108,16 @@ export function metadataFields(doctype:string,result:any,filterOnly=false):strin
   if(!doc||Number(doc.issingle)||Number(doc.istable)||Number(doc.is_virtual))throw Error("Unsupported or inaccessible DocType metadata");
   return [...new Set([...standardFields,...doc.fields.filter((f:any)=>f&&typeof f.fieldname==="string"&&safeField(f.fieldname)&&!(privateRecordName(doctype)&&f.fieldname==="title")&&!privateField(String(f.label??""))&&scalarTypes.has(f.fieldtype)&&!(f.fieldtype==="Link"&&(identityDocType.test(String(f.options??""))&&!(patientFieldKind(f.fieldname)==="id"&&/^Patient$/i.test(String(f.options??"")))||privateDocType.test(String(f.options??""))))&&!(f.fieldtype==="Data"&&/(?:phone|email|barcode|password)/i.test(String(f.options??"")))&&!Number(f.hidden)&&(!filterOnly||!Number(f.permlevel))).map((f:any)=>f.fieldname)])];
 }
+// Only metadata-verified date fields and explicitly reviewed business metrics/
+ // dimensions may be used in aggregate expressions. No user-supplied SQL.
+const aggregateSums=new Set(["base_grand_total","grand_total","base_net_total","net_total","base_total","total","total_qty","qty","quantity","base_rounded_total","rounded_total","outstanding_amount","paid_amount","base_paid_amount","amount","base_amount"]);
+const aggregateGroups=new Set(["status","workflow_state","territory","company","branch","department","camp_type","procedure","procedure_template","posting_date","date","docstatus","item_code","item_group","payment_method","mode_of_payment"]);
+export function analyticsFields(doctype:string,result:any){
+ const allowed=metadataFields(doctype,result,true);
+ const doc=result.docs.find((d:any)=>d?.name===doctype&&Array.isArray(d.fields));
+ const fields=doc.fields.filter((f:any)=>allowed.includes(f.fieldname));
+ return {dates:[...new Set<string>(["creation","modified",...fields.filter((f:any)=>["Date","Datetime"].includes(f.fieldtype)).map((f:any)=>f.fieldname)])],sums:fields.filter((f:any)=>aggregateSums.has(f.fieldname)&&["Currency","Int","Float","Percent"].includes(f.fieldtype)).map((f:any)=>f.fieldname) as string[],groups:[...new Set<string>(["docstatus",...fields.filter((f:any)=>aggregateGroups.has(f.fieldname)).map((f:any)=>f.fieldname)])]};
+}
 export type ListRequest={doctype:string;fields:string[];name?:string;after_name?:string;limit?:number;equals?:[string,string|number|boolean][]};
 export function planInherited(input:ListRequest,available:string[],filterable=available) {
   const doctype=safeDoctype(input.doctype);

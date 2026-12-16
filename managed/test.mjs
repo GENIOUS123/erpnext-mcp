@@ -45,7 +45,7 @@ test("inheritance is opt-in and denies protected names/fields",()=>{
 
 import {privateField,projectPrivateRecord,sensitiveValue,safeField,safeAgentName} from "./policy.ts";
 test("mandatory privacy policy excludes sensitive fields, labels, options and identity links",()=>{
-  const blocked=["phone","mobile_no","custom_Aadhaar_Number","adhar","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","full_name","date_of_birth","address_line1","remarks","description"];
+  const blocked=["phone","mobile_no","partner_mobile","organiser_mobile","custom_Aadhaar_Number","adhar","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","full_name","date_of_birth","address_line1","remarks","description"];
   for(const f of blocked)assert.equal(safeField(f),false,f);
   const metadata={docs:[{name:"Sales Invoice",fields:[
     ...blocked.map(fieldname=>({fieldname,fieldtype:"Data"})),
