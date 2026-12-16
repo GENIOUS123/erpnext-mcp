@@ -29,7 +29,9 @@
   ],
   "vars": {
     "ERP_ORIGIN": "https://erp.erchms.com",
-    "MANAGED_PUBLIC_ORIGIN": "https://erc-mcp-managed.small-bush-aaad.workers.dev"
+    "MANAGED_PUBLIC_ORIGIN": "https://erc-mcp-managed.small-bush-aaad.workers.dev",
+    "MANAGED_ADMIN_AUTH_MODE": "password",
+    "MANAGED_ADMIN_USERNAME": "admin"
   },
   "keep_vars": true
 }
