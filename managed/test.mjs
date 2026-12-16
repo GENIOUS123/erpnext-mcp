@@ -9,3 +9,20 @@ test("invalid policies rejected",()=>{for(const x of [{...rule,doctype:"Patient"
 test("API key format and high entropy",async()=>{const id=randomHex(16),secret=randomHex(32);assert.notEqual(secret,randomHex(32));assert.deepEqual(parseKey("Bearer erc_mcp_"+id+"."+secret),{id,secret});assert.equal(parseKey("Bearer existing-oauth-token"),null);assert.equal((await digest(secret)).length,64);});
 test("encrypted credentials bound to user",async()=>{const key=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64");const data={key:"erp_demo_key",secret:"erp_demo_secret"};const cipher=await seal(key,"id1",data);assert.ok(!cipher.includes(data.secret));assert.deepEqual(await open(key,"id1",cipher),data);await assert.rejects(()=>open(key,"id2",cipher));});
 test("admin authentication fails closed",async()=>{assert.equal(await adminIdentity(new Request("https://example.test"),"","",""),null);assert.equal(await adminIdentity(new Request("https://example.test",{headers:{"Cf-Access-Jwt-Assertion":"fake"}}),"https://test.cloudflareaccess.com","aud","admin@example.test"),null);});
+
+// Rendered admin JavaScript must parse; this catches escapes inside the HTML
+// template and verifies that the form never falls back to a credential GET.
+import {adminPage} from "./ui.ts";
+import vm from "node:vm";
+test("admin dashboard script parses and safely submits without navigation",async()=>{
+ const script=adminPage.match(/<script>([\s\S]*?)<\/script>/)[1];const compiled=new vm.Script(script);
+ assert.match(adminPage,/<form id="create" method="post" action="\/managed\/admin">/);
+ assert.match(adminPage,/<button id="issueButton" type="submit" disabled>/);
+ const elements=new Map();const $=id=>{if(!elements.has(id))elements.set(id,{value:"",textContent:"",hidden:true,disabled:false,append(){}});return elements.get(id);};
+ const calls=[];const rpc=async(path,opts)=>{calls.push({path,opts});return {ok:true,json:async()=>path.endsWith("/create")?{apiKey:"mock-key-not-real"}:path.endsWith("/list")?{users:[],disabled:false}:[]};};
+ compiled.runInNewContext({document:{getElementById:$},fetch:rpc,confirm:()=>false});
+ assert.equal($("issueButton").disabled,false);
+ Object.assign($("name"),{value:"Demo"});Object.assign($("erp"),{value:"demo@example.test"});Object.assign($("claude"),{value:"demo@gmail.com"});Object.assign($("key"),{value:"fake-key"});Object.assign($("secret"),{value:"fake-secret"});Object.assign($("policy"),{value:"[]"});Object.assign($("days"),{value:"90"});
+ let blocked=false;await $("create").onsubmit({preventDefault(){blocked=true}});
+ assert.equal(blocked,true);assert.ok(calls.some(r=>r.path==="/managed/admin/create"&&r.opts.method==="POST"));assert.match($("issued").textContent,/mock-key-not-real/);assert.equal($("issued").hidden,false);assert.equal($("key").value,"");assert.equal($("secret").value,"");assert.equal($("issueButton").disabled,false);
+});
