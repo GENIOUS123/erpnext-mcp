@@ -259,3 +259,26 @@ Deploy only `npx wrangler deploy --config managed/wrangler.jsonc`. Verify
 needed; retain the existing managed URL and key. Ask Claude to use
 `erp_managed_universal_read` for analytics and explicitly report policy blocks,
 never switch to browser/row pagination to bypass checks.
+
+### V6.1 analyst workflow and query recovery
+
+The MCP initialization instructions and capabilities now direct Claude to
+discover approved metadata for each DocType, plan complex queries, execute
+the preferred tool, and recover from correctable errors. A misspelled or
+missing approved field returns a structured error with approved choices,
+schema-discovery arguments and retry guidance. Claude may retry at most twice
+as instructed, only for semantically equivalent corrections. This is agent
+guidance, not a server-side retry counter; the server validates every
+execution and continues enforcing the existing rate/concurrency limits.
+
+A field/relationship excluded by policy returns `managed_policy_denied`,
+`retryable:false`, and no query results. For example, sales_partner grouping
+remains excluded; the connector must explain the limitation rather than
+substituting business_unit, extracting raw records, or trying another API.
+Large unindexed tables require index review; small unindexed tables may be
+queried over complete disjoint windows within the existing limit. No approval
+or privacy exception is changed. A successful technical aggregate is not
+necessarily the official MIS figure.
+
+Release health: `managed-key-v6.1-query-recovery`. Same nine tools, URL,
+accounts, native MCP and managed permissions.
