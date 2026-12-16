@@ -1,0 +1,135 @@
+import {McpServer,createMcpHandler} from "@modelcontextprotocol/server";
+import {z} from "zod";
+import {catalog,validatePolicy,plan,type Policy} from "./policy";
+import {adminIdentity,digest,equal,parseKey,randomHex,seal,open} from "./security";
+import {adminPage} from "./ui";
+interface Env {
+ MANAGED_STORE:DurableObjectNamespace; ERP_ORIGIN:string; MANAGED_ENCRYPTION_KEY:string;
+ ADMIN_ACCESS_ISSUER:string; ADMIN_ACCESS_AUDIENCE:string; ADMIN_EMAIL:string;
+ MANAGED_PUBLIC_ORIGIN:string;
+}
+type Cred={key:string;secret:string};
+type Account={id:string;name:string;erpUser:string;claudeEmail:string;encrypted:string;policy:Policy;active:boolean;hash:string;expires:number;revision:number;lastUsed?:number};
+const json=(data:unknown,status=200)=>Response.json(data,{status,headers:{"Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}});
+const deny=()=>json({error:"Unauthorized or inactive key"},401);
+const accountView=({encrypted,hash,...visible}:Account)=>visible;
+const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
+const registration=z.object({name:z.string().trim().min(1).max(120),erpUser:z.string().email().max(254),claudeEmail:z.string().email().max(254),credentials:credential,policy:z.unknown(),days:z.number().int().min(1).max(365)}).strict();
+async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={}){
+  const base=new URL(env.ERP_ORIGIN);
+  if(base.origin!=="https://erp.erchms.com"||base.href!==base.origin+"/")throw Error("ERP origin not configured");
+  const url=new URL(path,base);Object.entries(params).forEach(([k,v])=>url.searchParams.set(k,v));
+  const r=await fetch(url,{method:"GET",headers:{Authorization:"token "+creds.key+":"+creds.secret,Accept:"application/json"},redirect:"error",signal:AbortSignal.timeout(8000)});
+  if(!r.ok)throw Error("ERP rejected request");
+  if(!r.body)throw Error("Missing ERP response");
+  const reader=r.body.getReader();let total=0;const chunks:Uint8Array[]=[];
+  try{while(true){const {done,value}=await reader.read();if(done)break;total+=value.byteLength;if(total>150000)throw Error("ERP response too large");chunks.push(value);}}finally{await reader.cancel().catch(()=>{});}
+  const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+async function verifyUser(env:Env,creds:Cred,user:string){const r=await erp(env,creds,"/api/method/frappe.auth.get_logged_user");if(r.message!==user)throw Error("ERP credentials do not match the selected user");}
+const toolInput=z.object({doctype:z.enum(["Camp","Pre Camp"]),name:z.string().min(1).max(140),fields:z.array(z.string()).min(1).max(8)}).strict();
+function out(v:unknown){return {content:[{type:"text" as const,text:JSON.stringify(v)}]};}
+export class ManagedStore {
+ constructor(private state:DurableObjectState,private env:Env){}
+ private inFlight=0;
+ private async authorized(header:string|null):Promise<Account|null>{
+   const k=parseKey(header);if(!k)return null;const a=await this.state.storage.get<Account>("u:"+k.id);
+   if(!a||!a.active||a.expires<=Date.now()||!equal(a.hash,await digest(k.secret))||await this.state.storage.get("disabled"))return null;return a;
+ }
+ private async audit(event:string,id:string){const now=Date.now();await this.state.storage.put("a:"+String(now).padStart(16,"0")+":"+randomHex(6),{event,id,at:now});}
+ private async budget(id:string){
+   const minute=Math.floor(Date.now()/60000);return this.state.storage.transaction(async tx=>{
+     const k="rate:"+id;const r=await tx.get<{minute:number;n:number}>(k);const n=r?.minute===minute?r.n:0;
+     if(n>=20)return false;await tx.put(k,{minute,n:n+1});return true;
+   });
+ }
+ async fetch(req:Request):Promise<Response>{
+   const path=new URL(req.url).pathname;
+   try{
+    if(path==="/admin/list"){const entries=await this.state.storage.list<Account>({prefix:"u:",limit:200});return json({users:[...entries.values()].map(accountView),disabled:!!await this.state.storage.get("disabled"),catalog});}
+    if(path==="/admin/audit"){const entries=await this.state.storage.list({prefix:"a:",reverse:true,limit:100});return json([...entries.values()]);}
+    if(path==="/admin/disable"){const v=z.object({disabled:z.boolean()}).strict().parse(await req.json());await this.state.storage.put("disabled",v.disabled);await this.audit(v.disabled?"shutdown":"resume","all");return json({ok:true});}
+    if(path==="/admin/create"){
+      const v=registration.parse(await req.json()),policy=validatePolicy(v.policy);
+      await verifyUser(this.env,v.credentials,v.erpUser);
+      const id=randomHex(16),secret=randomHex(32);
+      const a:Account={id,name:v.name,erpUser:v.erpUser,claudeEmail:v.claudeEmail,policy,active:true,encrypted:await seal(this.env.MANAGED_ENCRYPTION_KEY,id,v.credentials),hash:await digest(secret),expires:Date.now()+v.days*86400000,revision:1};
+      await this.state.storage.transaction(async tx=>{const key="email:"+v.erpUser.toLowerCase();if(await tx.get(key))throw Error("ERP user already registered");await tx.put("u:"+id,a);await tx.put(key,id);});
+      await this.audit("create",id);return json({user:accountView(a),apiKey:"erc_mcp_"+id+"."+secret});
+    }
+    if(path==="/admin/change"){
+      const v=z.object({id:z.string().regex(/^[a-f0-9]{32}$/),action:z.enum(["suspend","resume","rotate","policy","credentials"]),policy:z.unknown().optional(),days:z.number().int().min(1).max(365).optional(),credentials:credential.optional()}).strict().parse(await req.json());
+      const a=await this.state.storage.get<Account>("u:"+v.id);if(!a)return json({error:"Not found"},404);
+      let apiKey:string|undefined;
+      const revision=a.revision;
+      if(v.action==="credentials"){if(!v.credentials)throw Error("Credentials required");await verifyUser(this.env,v.credentials,a.erpUser);a.encrypted=await seal(this.env.MANAGED_ENCRYPTION_KEY,a.id,v.credentials);}
+      if(v.action==="policy")a.policy=validatePolicy(v.policy);
+      if(v.action==="suspend")a.active=false;
+      if(v.action==="resume")a.active=true;
+      if(v.action==="rotate"){if(!v.days)throw Error("Validity required");const s=randomHex(32);a.hash=await digest(s);a.expires=Date.now()+v.days*86400000;apiKey="erc_mcp_"+a.id+"."+s;}
+      a.revision++;
+      await this.state.storage.transaction(async tx=>{const current=await tx.get<Account>("u:"+a.id);if(current?.revision!==revision)throw Error("Concurrent change");await tx.put("u:"+a.id,a);});
+      await this.audit(v.action,a.id);return json({user:accountView(a),...(apiKey?{apiKey}:{})});
+    }
+    const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
+    if(path==="/auth")return json({ok:true});
+    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,scope:"Only approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(path!=="/read")return json({error:"Not found"},404);
+    if(this.inFlight>=2)return json({error:"Managed request limit reached"},429);
+    this.inFlight++;
+    try{
+      if(!await this.budget(a.id))return json({error:"Managed request limit reached"},429);
+      const v=toolInput.parse(await req.json());const q=plan(a.policy,v.doctype,v.fields,v.name);
+      const creds=credential.parse(await open(this.env.MANAGED_ENCRYPTION_KEY,a.id,a.encrypted));
+      await verifyUser(this.env,creds,a.erpUser);
+      const rule=a.policy.find(p=>p.doctype===v.doctype)!;
+      const fetchFields=[...new Set([...q.fields,"name",...(!rule.allTerritories?["territory"]:[])])];
+      const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(v.doctype),{fields:JSON.stringify(fetchFields),filters:JSON.stringify(q.filters),limit_page_length:"1",limit_start:"0"});
+      if(!Array.isArray(r.data)||r.data.length>1||r.data.some((row:any)=>!row||row.name!==v.name||(!rule.allTerritories&&!rule.territories.includes(row.territory))))throw Error("Invalid or out-of-scope ERP response");
+      const updated=await this.authorized(req.headers.get("Authorization"));
+      if(!updated||updated.revision!==a.revision)throw Error("Access changed");
+      // Explicit response projection; never return upstream error/body or extra fields.
+      const records=r.data.map((row:Record<string,unknown>)=>Object.fromEntries(q.fields.filter(f=>Object.hasOwn(row,f)).map(f=>[f,row[f]])));
+      await this.audit("read_allowed",a.id);
+      await this.state.storage.transaction(async tx=>{const current=await tx.get<Account>("u:"+a.id);if(current?.revision===a.revision){current.lastUsed=Date.now();await tx.put("u:"+a.id,current);}});
+      const final=await this.authorized(req.headers.get("Authorization"));if(!final||final.revision!==a.revision)throw Error("Access changed");
+      return json({doctype:v.doctype,records,scope:a.policy.find(p=>p.doctype===v.doctype)?.allTerritories?"All approved ERP-visible territories":"Restricted territories",readOnly:true});
+    }catch{await this.audit("read_denied",a.id);return json({error:"Read rejected by policy or ERP"},403);}finally{this.inFlight--;}
+   }catch{return json({error:"Request rejected. Check configuration, credentials and policy."},400);}
+ }
+}
+const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record"];
+export default {
+ async fetch(req:Request,env:Env):Promise<Response>{
+  try{
+   const url=new URL(req.url),path=url.pathname;
+   if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
+   const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
+   const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v1",read_only:true,tools:TOOLS});
+   if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
+     if(!await adminIdentity(req,env.ADMIN_ACCESS_ISSUER,env.ADMIN_ACCESS_AUDIENCE,env.ADMIN_EMAIL))return deny();
+     if(path==="/managed/admin"&&req.method==="GET")return new Response(adminPage,{headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Content-Security-Policy":"default-src 'none';script-src 'unsafe-inline';style-src 'unsafe-inline';connect-src 'self';frame-ancestors 'none';base-uri 'none';form-action 'none'","Referrer-Policy":"no-referrer","X-Content-Type-Options":"nosniff"}});
+     const sub=path.slice("/managed".length);
+     if(req.method==="GET"&&["/admin/list","/admin/audit"].includes(sub))return internal(sub);
+     if(req.method==="POST"&&["/admin/create","/admin/change","/admin/disable"].includes(sub)&&req.headers.get("Origin")===url.origin&&req.headers.get("Content-Type")?.startsWith("application/json")){
+       const raw=await req.text();if(raw.length>24000)return json({error:"Request too large"},413);
+       return internal(sub,"POST",JSON.parse(raw));
+     }
+     return json({error:"Not found"},404);
+   }
+   if(path!=="/managed/mcp")return json({error:"Not found"},404);
+   const auth=await internal("/auth");if(!auth.ok)return deny();
+   const handler=createMcpHandler(()=>{
+      const s=new McpServer({name:"erc-managed-readonly",version:"1.0.0"});
+      const metadata={readOnlyHint:true,destructiveHint:false,openWorldHint:false};
+      s.registerTool(TOOLS[0],{description:"Managed connection status",inputSchema:z.object({}),annotations:metadata},async()=>out({authenticated:true,readOnly:true}));
+      s.registerTool(TOOLS[1],{description:"Approved data coverage and restrictions",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[2],{description:"Read an exact named Camp or Pre Camp record, within approved fields and assigned territory. No arbitrary SQL, listing or writes.",inputSchema:toolInput,annotations:metadata},async(v)=>{const r=await internal("/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      return s;
+   });
+   return handler.fetch(req);
+  }catch{return json({error:"Managed service unavailable"},503);}
+ }
+} satisfies ExportedHandler<Env>;
