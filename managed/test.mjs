@@ -38,6 +38,7 @@ test("inheritance is opt-in and denies protected names/fields",()=>{
  assert.ok(fields.includes("customer"));assert.ok(!fields.includes("weird_name"));assert.ok(!fields.includes("api_token"));assert.ok(!fields.includes("items"));assert.ok(!fields.includes("hidden_field"));
  assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["*"]},fields));
  assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],equals:[["api_token","test"]]},fields));
- assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],limit:26},fields));
+ assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],limit:101},fields));
+ assert.equal(planInherited({doctype:"Camp Event Details",fields:["name"],limit:100},["name"]).limit,100);
  assert.deepEqual(planInherited({doctype:"Sales Invoice",fields:["customer"],after_name:"SI-1",equals:[["customer","CUST-1"]]},fields).filters,[["name",">","SI-1"],["customer","=","CUST-1"]]);
 });
