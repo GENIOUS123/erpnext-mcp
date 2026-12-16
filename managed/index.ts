@@ -68,6 +68,18 @@ const inheritedInput=z.object({date_field:z.string().max(80).optional(),date_fro
 const schemaInput=z.object({doctype:z.string().min(1).max(80)}).strict();
 const countInput=z.object({date_field:z.string().max(80).optional(),doctype:z.string().min(1).max(80),all_time:z.boolean().default(false),date_from:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),date_to_exclusive:z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
 const aggregateInput=z.object({doctype:z.string().min(1).max(80),metric:z.enum(["count","sum"]),sum_field:z.string().max(80).optional(),group_by:z.string().max(80).optional(),date_field:z.string().max(80).optional(),date_from:dateKey,date_to_exclusive:dateKey,equals:countInput.shape.equals}).strict();
+// V6 is deliberately a bounded business-link aggregate engine, not a generic
+// SQL executor. The same plan builder is called immediately before execution.
+const QUERY_POLICY="managed-query-v6-business-links";
+const QUERY_LINKS=new Map<string,string>([
+ ["business_unit","Business Unit"],["territory","Territory"],["company","Company"],
+ ["branch","Branch"],["department","Department"],["item_code","Item"],["item_group","Item Group"]
+]);
+const universalInput=aggregateInput.extend({joins:z.array(z.object({
+ link_field:z.string().max(80),doctype:z.string().min(1).max(80)
+}).strict()).max(2).default([])}).strict();
+type UniversalInput=z.infer<typeof universalInput>;
+const JOIN_BATCH=20,UNINDEXED_TABLE_MAX=100000,QUERY_BUDGET_MS=25000;
 // Some MCP clients reject boolean tuple-tail schemas even though draft
 // 2020-12 permits them. Keep the exact Zod validator (including defaults)
 // and publish the equivalent object schema instead of widening the tuple.
@@ -122,7 +134,87 @@ async function inheritedMetadata(env:Env,creds:Cred,doctype:string) {
   const probe=await erp(env,creds,"/api/resource/"+encodeURIComponent(doctype),{fields:'["name"]',limit_page_length:"1",limit_start:"0",order_by:"name asc"},150000,"doctype_permission_probe");
   if(!Array.isArray(probe.data)||probe.data.length>1)throw Error("Read permission could not be verified");
   const meta=await erp(env,creds,"/api/method/frappe.desk.form.load.getdoctype",{doctype},2*1024*1024,"doctype_metadata",15000);
-  return {fields:metadataFields(doctype,meta),filterable:metadataFields(doctype,meta,true),analytics:analyticsFields(doctype,meta)};
+  const fields=metadataFields(doctype,meta),filterable=metadataFields(doctype,meta,true);
+  const doc=meta.docs.find((d:any)=>d?.name===doctype);
+  const links:Record<string,string>=Object.fromEntries(doc.fields.filter((f:any)=>filterable.includes(f.fieldname)&&f.fieldtype==="Link"&&QUERY_LINKS.get(f.fieldname)===f.options).map((f:any)=>[f.fieldname,f.options]));
+  return {fields,filterable,analytics:analyticsFields(doctype,meta),links};
+}
+// Planning uses fresh metadata and index profile under the current ERP user.
+// The profile is an estimate, not a database EXPLAIN or cancellation guarantee.
+async function prepareUniversal(env:Env,creds:Cred,v:UniversalInput){
+ const source=await inheritedMetadata(env,creds,v.doctype);
+ const q=planInherited({doctype:v.doctype,fields:["name"],equals:v.equals},source.fields,source.filterable);
+ const dates=dateFilters(v,source.analytics.dates,true,true);
+ if(v.metric==="sum"&&(!v.sum_field||!source.analytics.sums.includes(v.sum_field))||v.metric==="count"&&v.sum_field)throw Error("Metric or grouping field is not approved");
+ let last=source,lastDoc=v.doctype;
+ const seen=new Set([v.doctype]);
+ for(const j of v.joins){
+   if(seen.has(j.doctype)||last.links[j.link_field]!==j.doctype)throw Error("Unapproved or cyclic business link");
+   seen.add(j.doctype);
+   last=await inheritedMetadata(env,creds,j.doctype);lastDoc=j.doctype;
+ }
+ if(v.joins.length&&!v.group_by||v.group_by&&!last.analytics.groups.includes(v.group_by))throw Error("Metric or grouping field is not approved");
+ const profile=(await erp(env,creds,"/api/method/erp_mcp_table_profile",{doctype:q.doctype},150000,"managed_query_profile")).message;
+ if(profile?.doctype!==q.doctype||typeof profile.approximate_rows!=="number"||!Number.isFinite(profile.approximate_rows)||profile.approximate_rows<0||!Array.isArray(profile.indexes))throw Error("Managed query profile unavailable");
+ const date=v.date_field??"creation",eq=new Set(v.equals.map(([f])=>f));
+ const indexed=profile.indexes.some((x:any)=>Array.isArray(x?.columns)&&x.columns.every((f:any)=>typeof f==="string")&&x.columns.includes(date)&&x.columns.slice(0,x.columns.indexOf(date)).every((f:string)=>eq.has(f)));
+ const days=(Date.parse(v.date_to_exclusive)-Date.parse(v.date_from))/86400000;
+ if(!indexed&&(days>RECORD_RANGE_DAYS||profile.approximate_rows>UNINDEXED_TABLE_MAX))throw Error("Managed query requires an eligible index or smaller indexed scope");
+ return {filters:[...dates,...q.filters],lastDoc,plan:{approved:true,policy:QUERY_POLICY,source:v.doctype,metric:v.metric,sum_field:v.sum_field??null,group_by:v.group_by??null,joins:v.joins,date_field:date,date_from:v.date_from,date_to_exclusive:v.date_to_exclusive,index_eligible:indexed,estimated_table_rows:profile.approximate_rows,max_groups:SUMMARY_MAX_GROUPS,intermediate_group_limit:SUMMARY_MAX_GROUPS,execution:"ERP permission-aware aggregate then bounded primary-key lookup; no SQL, no row multiplication",readOnly:true}};
+}
+function numericAggregate(raw:unknown,metric:UniversalInput["metric"]):number{
+ const n=raw===null&&metric==="sum"?0:typeof raw==="number"?raw:typeof raw==="string"&&/^-?\d+(?:\.\d+)?$/.test(raw)?Number(raw):NaN;
+ if(!Number.isFinite(n)||metric==="count"&&(!Number.isSafeInteger(n)||n<0))throw Error("Invalid aggregate value");
+ return n;
+}
+function linkId(value:unknown):string{
+ if(typeof value!=="string"||!value||value.length>140||/[\u0000-\u001f]/.test(value)||sensitiveValue(value))throw Error("Managed query join incomplete");
+ return value;
+}
+async function executeUniversal(env:Env,creds:Cred,v:UniversalInput,prepared:Awaited<ReturnType<typeof prepareUniversal>>,assertActive:()=>Promise<void>,started:number){
+ const check=async()=>{if(Date.now()-started>QUERY_BUDGET_MS)throw Error("Managed query time budget exceeded");await assertActive();};
+ await check();
+ const g=v.joins[0]?.link_field??v.group_by;
+ const expression=v.metric==="count"?"count(name) as total":"sum("+v.sum_field+") as total";
+ const params:Record<string,string>={doctype:v.doctype,fields:JSON.stringify([...(g?[g]:[]),expression]),filters:JSON.stringify(prepared.filters),limit_page_length:g?String(SUMMARY_MAX_GROUPS+1):"1",limit_start:"0",order_by:g?g+" asc":""};
+ if(g)params.group_by=g;
+ const rows=(await erp(env,creds,"/api/method/frappe.client.get_list",params,150000,"managed_query_aggregate")).message;
+ if(!Array.isArray(rows)||rows.length>(g?SUMMARY_MAX_GROUPS:1)||(!g&&rows.length!==1))throw Error("Aggregate result invalid or too many groups");
+ // Confirm the ERP did not silently cap grouped rows at a smaller page size.
+ if(g&&rows.length){await check();const extra=(await erp(env,creds,"/api/method/frappe.client.get_list",{...params,limit_page_length:"1",limit_start:String(rows.length)},150000,"managed_query_group_boundary")).message;
+   if(!Array.isArray(extra)||extra.length)throw Error("Aggregate result invalid or too many groups");
+ }
+ let buckets=rows.map((r:any)=>{if(g&&!Object.hasOwn(r,g))throw Error("Aggregate group is protected or invalid");return {key:g?r[g]:null,total:numericAggregate(r?.total,v.metric)};});
+ if(g&&new Set(buckets.map(b=>JSON.stringify(b.key))).size!==buckets.length)throw Error("Aggregate result invalid or too many groups");
+ for(let i=0;i<v.joins.length;i++){
+   const j=v.joins[i],next=v.joins[i+1]?.link_field??v.group_by!;
+   const ids=[...new Set(buckets.map(b=>linkId(b.key)))],lookup=new Map<string,unknown>();
+   for(let offset=0;offset<ids.length;offset+=JOIN_BATCH){
+     await check();
+     const batch=ids.slice(offset,offset+JOIN_BATCH);
+     const records=(await erp(env,creds,"/api/method/frappe.client.get_list",{doctype:j.doctype,fields:JSON.stringify(["name",next]),filters:JSON.stringify([["name","in",batch]]),limit_page_length:String(batch.length),limit_start:"0",order_by:"name asc"},150000,"managed_query_link")).message;
+     if(!Array.isArray(records)||records.length!==batch.length)throw Error("Managed query join incomplete");
+     for(const r of records){if(!r||!batch.includes(r.name)||lookup.has(r.name)||!Object.hasOwn(r,next))throw Error("Managed query join incomplete");lookup.set(r.name,r[next]);}
+   }
+   buckets=buckets.map(b=>({key:lookup.get(linkId(b.key)),total:b.total}));
+ }
+ const totals=new Map<string,{value:unknown,total:number,compensation:number}>();
+ for(const b of buckets){
+   let key:unknown=null;
+   if(v.group_by){
+     const projected=projectPrivateRecord(prepared.lastDoc,[v.group_by],{[v.group_by]:b.key});
+     if(!Object.hasOwn(projected,v.group_by)||projected[v.group_by]==="[REDACTED]")throw Error("Aggregate group is protected or invalid");
+     key=projected[v.group_by];
+   }
+   const k=JSON.stringify(key),old=totals.get(k)??{value:key,total:0,compensation:0};
+   // Compensated addition avoids significant rounding drift when regrouping.
+   const y=b.total-old.compensation,t=old.total+y;old.compensation=(t-old.total)-y;old.total=t;
+   if(!Number.isFinite(t)||v.metric==="count"&&!Number.isSafeInteger(t))throw Error("Invalid aggregate value");
+   totals.set(k,old);
+ }
+ await check();
+ if(totals.size>SUMMARY_MAX_GROUPS)throw Error("Aggregate result invalid or too many groups");
+ return {doctype:v.doctype,metric:v.metric,sum_field:v.sum_field??null,group_by:v.group_by??null,group_doctype:prepared.lastDoc,date_field:v.date_field??"creation",date_from:v.date_from,date_to_exclusive:v.date_to_exclusive,groups:[...totals.values()].map(x=>({...v.group_by?{[v.group_by]:x.value}:{},total:x.total})),group_count:totals.size,complete:true,readOnly:true,permission_enforced_by:"ERPNext",privacy_policy:privacyPolicyId,query_policy:QUERY_POLICY,plan:prepared.plan,consistency:"Live permission-aware reads, not a transactional snapshot."};
 }
 const toolInput=z.object({doctype:z.enum(["Camp","Pre Camp"]),name:z.string().min(1).max(140),fields:z.array(z.string()).min(1).max(8)}).strict();
 function out(v:unknown){return {content:[{type:"text" as const,text:JSON.stringify(v)}]};}
@@ -223,11 +315,11 @@ export class ManagedStore {
     }
     const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
     if(path==="/auth")return json({ok:true});
-    if(path==="/capabilities")return json({readOnly:true,policy:isInherited(a.policy)?a.policy:a.policy.map(r=>({...r,territories:r.territories.map(t=>sensitiveValue(t)?"[REDACTED]":t)})),privacy_policy:privacyPolicyId,privacy_enforced:true,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,metadata_timeout_seconds:15,record_max_bytes:150000,date_range_days:RECORD_RANGE_DAYS,summary_date_range_years:isInherited(a.policy)?SUMMARY_RANGE_YEARS:0,summary_max_groups:isInherited(a.policy)?SUMMARY_MAX_GROUPS:0,summary_long_range_requires_index:true,summary_unindexed_chunk_days:RECORD_RANGE_DAYS,summary_all_time:false},scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
-    if(!["/read","/inherited/read","/inherited/schema","/inherited/count","/inherited/aggregate"].includes(path))return json({error:"Not found"},404);
+    if(path==="/capabilities")return json({readOnly:true,policy:isInherited(a.policy)?a.policy:a.policy.map(r=>({...r,territories:r.territories.map(t=>sensitiveValue(t)?"[REDACTED]":t)})),privacy_policy:privacyPolicyId,privacy_enforced:true,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,metadata_timeout_seconds:15,record_max_bytes:150000,date_range_days:RECORD_RANGE_DAYS,summary_date_range_years:isInherited(a.policy)?SUMMARY_RANGE_YEARS:0,summary_max_groups:isInherited(a.policy)?SUMMARY_MAX_GROUPS:0,summary_long_range_requires_index:true,summary_unindexed_chunk_days:RECORD_RANGE_DAYS,summary_all_time:false,universal_query:isInherited(a.policy),universal_max_joins:2,universal_intermediate_groups:500,universal_unindexed_table_max:UNINDEXED_TABLE_MAX},query_policy:QUERY_POLICY,preferred_analytics_tool:isInherited(a.policy)?"erp_managed_universal_read":null,scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(!["/read","/inherited/read","/inherited/schema","/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path))return json({error:"Not found"},404);
     if(this.inFlight>=4)return json({error:"Managed concurrency limit reached. Run fewer simultaneous calls and retry.",code:"concurrency_limit",retry_after_seconds:3},429);
-    if(["/inherited/count","/inherited/aggregate"].includes(path)&&this.countInFlight)return json({error:"Only one managed aggregate can run at a time. Retry shortly.",code:"count_concurrency_limit",retry_after_seconds:3},429);
-    this.inFlight++;if(["/inherited/count","/inherited/aggregate"].includes(path))this.countInFlight=true;
+    if(["/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path)&&this.countInFlight)return json({error:"Only one managed aggregate can run at a time. Retry shortly.",code:"count_concurrency_limit",retry_after_seconds:3},429);
+    this.inFlight++;if(["/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path))this.countInFlight=true;
     try{
       if(!await this.budget(a.id))return json({error:"Managed per-user rate limit reached (40 reads per minute). Wait before retrying.",code:"user_rate_limit",retry_after_seconds:60-Math.floor(Date.now()/1000)%60},429);
       if(path!=="/read"){
@@ -235,9 +327,15 @@ export class ManagedStore {
         const creds=credential.parse(await open(this.env.MANAGED_ENCRYPTION_KEY,a.id,a.encrypted));
         await verifyUser(this.env,creds,a.erpUser);
         let result:unknown;
-        if(path==="/inherited/schema"){
-          const v=schemaInput.parse(await req.json());const {fields,filterable,analytics}=await inheritedMetadata(this.env,creds,v.doctype);
-          result={doctype:v.doctype,fields,filterable_fields:filterable,date_fields:analytics.dates,sum_fields:analytics.sums,group_fields:analytics.groups,readOnly:true,privacy_policy:privacyPolicyId,note:"Actual ERP permissions remain enforced; patient name and patient/MRD/MRN/UHID identifiers are explicitly allowed; other protected fields are excluded and sensitive values redacted."};
+        if(path==="/inherited/query-plan"||path==="/inherited/universal"){
+          const v=universalInput.parse(await req.json()),started=Date.now();
+          const prepared=await prepareUniversal(this.env,creds,v);
+          const assertActive=async()=>{const current=await this.authorized(req.headers.get("Authorization"));if(!current||current.revision!==a.revision)throw Error("Access changed");};
+          await assertActive();
+          result=path==="/inherited/query-plan"?{...prepared.plan,execution_required:"erp_managed_universal_read",note:"Preview only; execution always creates a fresh plan."}:await executeUniversal(this.env,creds,v,prepared,assertActive,started);
+        }else if(path==="/inherited/schema"){
+          const v=schemaInput.parse(await req.json());const {fields,filterable,analytics,links}=await inheritedMetadata(this.env,creds,v.doctype);
+          result={doctype:v.doctype,business_links:links,fields,filterable_fields:filterable,date_fields:analytics.dates,sum_fields:analytics.sums,group_fields:analytics.groups,readOnly:true,privacy_policy:privacyPolicyId,note:"Actual ERP permissions remain enforced; patient name and patient/MRD/MRN/UHID identifiers are explicitly allowed; other protected fields are excluded and sensitive values redacted."};
         }else if(path==="/inherited/count"){
           const v=countInput.parse(await req.json());
           const {fields,filterable,analytics}=await inheritedMetadata(this.env,creds,v.doctype);const dates=countDateFilters(v,analytics.dates);
@@ -321,14 +419,18 @@ export class ManagedStore {
       if(e instanceof ErpConnectionError)return json({error:e.code==="erp_response_too_large"?(e.stage==="doctype_metadata"?"ERP DocType metadata exceeds the 2 MiB limit.":"ERP record response exceeds 150 KB. Retry with fewer fields or rows."):"ERP connection or response failed.",code:e.code,stage:e.stage},502);
       if(e instanceof z.ZodError)return json({error:"Invalid tool arguments. Refresh connector tools and check the required fields and limits.",code:"invalid_tool_input"},400);
       const known:Record<string,string>={"Fields not approved by metadata":"Requested fields are unavailable or protected. Use erp_describe_doctype.","Invalid equality filter":"Filter field or value is not allowed. Use filterable_fields from erp_describe_doctype.","Protected or invalid DocType":"DocType is invalid or blocked by the mandatory security/privacy policy.","Unsupported or inaccessible DocType metadata":"DocType metadata is unavailable or unsupported (e.g. child or Single DocType).","Date range requires an approved date field and both dates":"Select a date_fields entry and supply both dates.","Date range must be 1 to 31 days":"Individual records must use a 1–31 day date range, with exclusive end date.","Summary date range must be within 3 years":"Summaries require a valid date range of up to 3 calendar years, with exclusive end date.","All-time summaries are not supported":"Provide a bounded summary date range of up to 3 calendar years (all_time is no longer supported).","Long summary requires an eligible date index":"For summaries longer than 31 days, use an indexed date field and any required leading equality filters, or split the request into non-overlapping windows of at most 31 days; combine only complete additive aggregate results.","Metric or grouping field is not approved":"Choose a sum_fields/group_fields entry advertised by erp_describe_doctype.","Invalid cursor":"Cursor expired or invalid for this account or query. Begin a new page sequence.","Aggregate result invalid or too many groups":"Aggregate result is invalid or exceeds 500 groups. Narrow the range or filters. No partial total was returned.","Aggregate group is protected or invalid":"ERP returned a protected group value; use a different approved grouping."};
+      if(e instanceof Error){
+        const queryErrors:Record<string,string>={"Unapproved or cyclic business link":"Choose a metadata-confirmed business_links relationship, up to two non-cyclic hops.","Managed query profile unavailable":"Live ERP table profile is unavailable; no aggregate was executed.","Managed query requires an eligible index or smaller indexed scope":"Use an eligible indexed date field, or non-overlapping windows of at most 31 days when the estimated table has at most 100000 rows.","Managed query join incomplete":"A linked record was missing, invalid, or not readable by this ERP user. No partial result returned.","Managed query time budget exceeded":"Query exceeded its time budget. Narrow the scope; no partial result returned."};
+        if(Object.hasOwn(queryErrors,e.message))return json({error:queryErrors[e.message],code:"managed_query_rejected"},403);
+      }
       const detail=e instanceof Error&&Object.hasOwn(known,e.message)?known[e.message]:null;
       if(e instanceof Error&&e.message==="Long summary requires an eligible date index")return json({error:detail,code:"summary_index_required",max_chunk_days:RECORD_RANGE_DAYS},403);
       return json({error:detail??"Read rejected by managed policy or unsupported fields. Use erp_describe_doctype to check readable, filterable and analytics fields.",code:"managed_policy_or_input"},403);
-    }finally{this.inFlight--;if(["/inherited/count","/inherited/aggregate"].includes(path))this.countInFlight=false;}
+    }finally{this.inFlight--;if(["/inherited/count","/inherited/aggregate","/inherited/query-plan","/inherited/universal"].includes(path))this.countInFlight=false;}
    }catch{return json({error:"Request rejected. Check configuration, credentials and policy."},400);}
  }
 }
-const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record","erp_describe_doctype","erp_list_records","erp_count_records","erp_aggregate_records"];
+const TOOLS=["erp_connection_status","erp_capabilities","erp_read_camp_record","erp_describe_doctype","erp_list_records","erp_count_records","erp_aggregate_records","erp_managed_query_plan","erp_managed_universal_read"];
 export default {
  async fetch(req:Request,env:Env):Promise<Response>{
   try{
@@ -336,7 +438,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v5.1-schema-portable",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v6-query-policy",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
@@ -378,12 +480,14 @@ export default {
       const s=new McpServer({name:"erc-managed-readonly",version:"1.0.0"});
       const metadata={readOnlyHint:true,destructiveHint:false,openWorldHint:false};
       s.registerTool(TOOLS[0],{description:"Managed connection status",inputSchema:z.object({}),annotations:metadata},async()=>out({authenticated:true,readOnly:true}));
-      s.registerTool(TOOLS[1],{description:"Approved data coverage and restrictions",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[1],{description:"Approved data coverage, query policy and preferred analytics tool. For MIS counts, sums and joins use erp_managed_universal_read; it automatically plans and validates each execution.",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[2],{description:"Read an exact named Camp or Pre Camp record, within approved fields and assigned territory. No arbitrary SQL, listing or writes.",inputSchema:toolInput,annotations:metadata},async(v)=>{const r=await internal("/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
-      s.registerTool(TOOLS[3],{description:"Inherited ERP permission mode only: discover safe scalar fields for a readable ordinary DocType. No credentials, raw metadata or scripts.",inputSchema:schemaInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/schema","POST",v);return {...out(await r.json()),isError:!r.ok};});
-      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact approved record name, opaque next_cursor as cursor, optional 1–31 day date range, or up to four safe equality filters; at most 100 rows (default 25, 150 KB response cap). Use the exact ERP DocType name, e.g. Camp Event Details. Patient name and patient/MRD/MRN/UHID IDs are allowed with ERP permission. Contact, bank and government ID fields remain blocked; other detected sensitive values masked. No SQL, write methods or linked child tables. Use erp_count_records for counts and erp_aggregate_records for approved SUM/GROUP BY.",inputSchema:portableInput(inheritedInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[3],{description:"Inherited ERP permission mode only: discover safe scalar fields, approved business_links, date_fields, sum_fields and group_fields for a readable ordinary DocType. No credentials, raw metadata or scripts.",inputSchema:schemaInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/schema","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact approved record name, opaque next_cursor as cursor, optional 1–31 day date range, or up to four safe equality filters; at most 100 rows (default 25, 150 KB response cap). Use the exact ERP DocType name, e.g. Camp Event Details. Patient name and patient/MRD/MRN/UHID IDs are allowed with ERP permission. Contact, bank and government ID fields remain blocked; other detected sensitive values masked. No SQL, write methods or linked child tables. For analytics prefer erp_managed_universal_read (mandatory automatic query planning); existing count and aggregate tools remain available.",inputSchema:portableInput(inheritedInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[5],{description:"Inherited mode only: permission-aware count of ERP records with no identifiers returned. Provide an approved date field and a bounded date range of up to 3 calendar years, with exclusive end date and optional approved equality filters. Ranges over 31 days require an eligible date index. If unavailable, use disjoint windows of at most 31 days, sequentially; sum complete counts only when each record belongs to exactly one window. Overall requested span must not exceed 3 years. all_time is no longer supported. No row data, arbitrary SQL, or writes.",inputSchema:portableInput(countInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/count","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[6],{description:"Server-side permission-aware COUNT or SUM, optionally GROUP BY one approved business dimension, over up to 3 calendar years with a maximum of 500 summary groups. Ranges over 31 days require an eligible date index. If unavailable, use disjoint windows of at most 31 days sequentially; merge complete additive totals by group, not raw records. Keep overall span within 3 years and final groups at most 500; report any missing or failed chunk, never claim a partial total is complete. More than 500 groups per request is rejected, never truncated. Use this instead of fetching raw record pages for MIS. Use erp_describe_doctype to discover date_fields, sum_fields and group_fields. No identifiers returned as groups, arbitrary SQL, joins, or writes. For Sales Invoice revenue use posting_date, base_grand_total and submitted docstatus=1 when consistent with the approved metric. For Clinical Procedure use a verified booking_date or end_date according to the actual surgery metric; use docstatus=1 for submitted records if appropriate. Do not equate procedure record count with completed surgery count without verifying the business rules.",inputSchema:portableInput(aggregateInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/aggregate","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[7],{description:"Optional read-only preview for complex managed analytics. Validates live ERP permissions, metadata, date bounds, business links and index eligibility without executing the aggregate. Use erp_describe_doctype first. Execution never trusts this preview; it rebuilds the plan automatically.",inputSchema:portableInput(universalInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/query-plan","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[8],{description:"PREFERRED for managed MIS analytics: COUNT or SUM and optional GROUP BY. Automatically creates and validates a fresh mandatory query plan before execution, using the current ERP user's permissions and mandatory privacy policy. Discover exact field names with erp_describe_doctype. Use joins only for metadata-confirmed business_links, up to two many-to-one hops (three DocTypes); group_by refers to the last DocType, metric and date/filter fields to the source. No arbitrary SQL, console, identity joins, child tables or writes. Up to 3 years indexed, unindexed maximum 31 days on small tables, max 500 groups including intermediate groups; narrow failed queries, never present partial results. For multi-window additive summaries combine only complete disjoint windows. For surgery or revenue match the approved MIS business rules; record COUNT and invoice SUM are not automatically official MIS measures. Prefer this tool instead of fetching raw records or using browser fallback.",inputSchema:portableInput(universalInput),annotations:metadata},async(v)=>{const r=await internal("/inherited/universal","POST",v);return {...out(await r.json()),isError:!r.ok};});
       return s;
    });
    return handler.fetch(req);
