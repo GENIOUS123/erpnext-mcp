@@ -103,6 +103,9 @@ test("provisioning returns safe actionable diagnostics without exposing credenti
    env.ERP_ORIGIN="";assert.equal((await call()).code,"erp_origin_invalid");env.ERP_ORIGIN="https://erp.erchms.com";
    assert.equal((await call()).code,"erp_connection_failed");
    globalThis.fetch=async()=>new Response("fake_secret_123",{status:403});assert.equal((await call()).code,"erp_auth_rejected");
+   globalThis.fetch=async(url,opts)=>{assert.equal(typeof url,"string");assert.equal(opts.redirect,"manual");return new Response("fake_secret_123",{status:302,headers:{Location:"https://untrusted.example.test"}});};assert.equal((await call()).code,"erp_redirect");
+   globalThis.fetch=async()=>new Response("<html>fake_secret_123</html>");assert.equal((await call()).code,"erp_response_invalid");
+   globalThis.fetch=async()=>new Response("x".repeat(150001));assert.equal((await call()).code,"erp_response_too_large");
    globalThis.fetch=async()=>new Response("fake_secret_123",{status:502});assert.equal((await call()).code,"erp_http_error");
    globalThis.fetch=async()=>Response.json({message:"Guest"});assert.equal((await call()).code,"erp_identity_missing");
    globalThis.fetch=async()=>Response.json({message:"other@example.test"});assert.equal((await call()).code,"erp_identity_mismatch");
