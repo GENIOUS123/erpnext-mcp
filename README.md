@@ -262,8 +262,10 @@ rather than simply relying on closing a browser tab.
 ### Verification and rollout
 
 Run with Node 24: `npm install && npm run check && npm run test:oauth`, then
-`npx wrangler deploy --dry-run`. The OAuth unit suite uses in-memory KV and
-does not contact GitHub or ERP. Before merging/deploying, ensure the build passes.
+`npx wrangler deploy --dry-run`. The OAuth suite uses in-memory KV and
+does not contact GitHub or ERP. Provider-level tests use the actual installed
+OAuth library with mocked Worker bindings/identity and published metadata;
+these test DCR, CIMD, PKCE, refresh and isolated grant revocation. Before merging/deploying, ensure the build passes.
 After deployment:
 
 - Check health build ID is multi-client-oauth-20261216-1.
