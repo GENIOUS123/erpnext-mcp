@@ -152,16 +152,76 @@ test("managed privacy retains approved patient identifiers and protects unrelate
    assert.equal(page.next_after_name,undefined);assert.ok(page.next_cursor);assert.ok(!JSON.stringify(page).includes(identity));
    const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);const nextPage=await next.json();assert.equal(nextPage.records[0].name,"SYNTHETIC-SECOND");
    assert.equal((await call("/inherited/read",{...q,cursor:"invalid.token"},apiKey)).status,403);
-   const count=await call("/inherited/count",{doctype:"Patient",all_time:true},apiKey);assert.equal(count.status,200);const aggregate=await count.json();assert.equal(aggregate.total,1234567);assert.ok(!JSON.stringify(aggregate).includes(identity));assert.equal(aggregate.records,undefined);
+   const count=await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"},apiKey);assert.equal(count.status,200);const aggregate=await count.json();assert.equal(aggregate.total,1234567);assert.ok(!JSON.stringify(aggregate).includes(identity));assert.equal(aggregate.records,undefined);
+   assert.equal((await call("/inherited/count",{doctype:"Patient",all_time:true},apiKey)).status,403);
    assert.equal((await call("/inherited/count",{doctype:"Patient",all_time:true,equals:[["status","Active"]]},apiKey)).status,403);
    assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08",equals:[["custom_mobile","0000000000"]]},apiKey)).status,403);
    assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"},apiKey)).status,200);
-   assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2027-02-01"},apiKey)).status,403);
+   assert.equal((await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2029-12-02"},apiKey)).status,403);
    const window={date_field:"posting_date",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"};
    const ranged=await call("/inherited/read",{...q,...window},apiKey);assert.equal(ranged.status,200);assert.equal(rangedCalls,1);const rp=await ranged.json();assert.equal(rp.next_after_name,undefined);
    assert.equal((await call("/inherited/read",{...q,cursor:rp.next_cursor},apiKey)).status,403);
    const a=await call("/inherited/aggregate",{doctype:"Patient",metric:"sum",sum_field:"base_grand_total",group_by:"status",...window},apiKey);assert.equal(a.status,200);assert.deepEqual((await a.json()).groups,[{status:"Active",total:1500}]);const groupedCount=await call("/inherited/aggregate",{doctype:"Patient",metric:"count",group_by:"status",...window},apiKey);assert.equal(groupedCount.status,200);assert.deepEqual((await groupedCount.json()).groups,[{status:"Active",total:42}]);
    assert.equal((await call("/inherited/aggregate",{doctype:"Patient",metric:"sum",sum_field:"mrd_id",group_by:"patient_name",...window},apiKey)).status,403);
    assert.equal((await call("/inherited/read",{...q,date_field:"custom_mobile",...{date_from:window.date_from,date_to_exclusive:window.date_to_exclusive}},apiKey)).status,403);
+ }finally{globalThis.fetch=original;}
+});
+
+test("V5 three-year summaries: indexed surgery COUNT and revenue SUM, 500 group boundary, unchanged raw limits",async()=>{
+ const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
+ const calls=[];let rows=2,denyProfile=false,denyAggregate=false,invalidIndex=false,privateGroup=false;
+ const common=[{fieldname:"business_unit",label:"Business Unit",fieldtype:"Link",options:"Business Unit"},{fieldname:"territory",fieldtype:"Link",options:"Territory"},{fieldname:"patient_name",fieldtype:"Data"},{fieldname:"mobile_no",fieldtype:"Data"}];
+ const fields={"Clinical Procedure":[...common,{fieldname:"booking_date",fieldtype:"Date"},{fieldname:"end_date",fieldtype:"Date"}],"Sales Invoice":[...common,{fieldname:"posting_date",fieldtype:"Date"},{fieldname:"base_grand_total",fieldtype:"Currency"},{fieldname:"invoice_for",fieldtype:"Select"},{fieldname:"api_secret",fieldtype:"Data"}]};
+ globalThis.fetch=async(url,opts)=>{
+   const u=new URL(url);assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");const dt=u.searchParams.get("doctype");
+   if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
+   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:dt,fields:fields[dt]}]});
+   if(u.pathname.endsWith("erp_mcp_table_profile")){calls.push({kind:"profile",dt});if(denyProfile)return new Response(null,{status:403});return Response.json({message:{doctype:dt,indexes:invalidIndex?[]:dt==="Clinical Procedure"?[{columns:["booking_date"]},{columns:["docstatus","end_date"]}]:[{columns:["posting_date"]},{columns:["docstatus","posting_date"]}]}});}
+   if(u.pathname.endsWith("frappe.client.get_list")){
+     calls.push({kind:"aggregate",dt,fields:JSON.parse(u.searchParams.get("fields")),filters:JSON.parse(u.searchParams.get("filters")),limit:u.searchParams.get("limit_page_length")});
+     if(denyAggregate)return new Response(null,{status:403});
+     const group=u.searchParams.get("group_by");
+     const total=dt==="Clinical Procedure"?2:1250.25;
+     return Response.json({message:group?Array.from({length:rows},(_,i)=>({[group]:privateGroup?"private@example.test":"Unit "+i,total,patient_name:"never return"})):[{total,patient_name:"never return"}]});
+   }
+   if(u.pathname.startsWith("/api/resource/")){
+     const requested=JSON.parse(u.searchParams.get("fields"));
+     if(requested.includes("count(name) as total")){calls.push({kind:"count",filters:JSON.parse(u.searchParams.get("filters"))});return Response.json({data:[{total:4321,name:"never return"}]});}
+     assert.deepEqual(requested,["name"]);assert.equal(u.searchParams.get("limit_page_length"),"1");return Response.json({data:[{name:"SYNTHETIC"}]});
+   }throw Error("Unexpected ERP endpoint");
+ };
+ const call=(path,body,key)=>store.fetch(new Request("https://internal"+path,{method:body===undefined?"GET":"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})}));
+ try{
+   const form={name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90};
+   const {user,apiKey}=await (await call("/admin/create",form)).json();assert.ok(apiKey);
+   const cap=await (await call("/capabilities",undefined,apiKey)).json();assert.equal(cap.limits.max_rows,100);assert.equal(cap.limits.date_range_days,31);assert.equal(cap.limits.summary_date_range_years,3);assert.equal(cap.limits.summary_max_groups,500);
+   const window={date_from:"2023-12-16",date_to_exclusive:"2026-12-16"};
+   const surgery={doctype:"Clinical Procedure",metric:"count",group_by:"business_unit",date_field:"end_date",equals:[["docstatus",1]],...window};
+   const revenue={doctype:"Sales Invoice",metric:"sum",sum_field:"base_grand_total",group_by:"business_unit",date_field:"posting_date",equals:[["docstatus",1]],...window};
+   const surgical=await call("/inherited/aggregate",surgery,apiKey);assert.equal(surgical.status,200);assert.deepEqual((await surgical.json()).groups,[{business_unit:"Unit 0",total:2},{business_unit:"Unit 1",total:2}]);assert.deepEqual(calls.at(-1),{kind:"aggregate",dt:"Clinical Procedure",fields:["business_unit","count(name) as total"],filters:[["end_date",">=","2023-12-16"],["end_date","<","2026-12-16"],["docstatus","=",1]],limit:"501"});
+   const sales=await call("/inherited/aggregate",revenue,apiKey);assert.equal(sales.status,200);assert.equal((await sales.json()).groups[0].total,1250.25);assert.deepEqual(calls.at(-1).fields,["business_unit","sum(base_grand_total) as total"]);
+   rows=500;const max=await call("/inherited/aggregate",revenue,apiKey);assert.equal(max.status,200);const data=await max.json();assert.equal(data.group_count,500);assert.equal(data.complete,true);assert.ok(!JSON.stringify(data).includes("never return"));
+   rows=501;const overflow=await call("/inherited/aggregate",revenue,apiKey);assert.equal(overflow.status,403);assert.match((await overflow.json()).error,/500 groups/);rows=2;
+   const count=await call("/inherited/count",{doctype:"Clinical Procedure",date_field:"end_date",equals:[["docstatus",1]],...window},apiKey);assert.equal(count.status,200);assert.equal((await count.json()).total,4321);
+   const prior=calls.filter(x=>x.kind==="aggregate").length;
+   assert.equal((await call("/inherited/aggregate",{...surgery,date_to_exclusive:"2026-12-17"},apiKey)).status,403);
+   assert.equal((await call("/inherited/aggregate",{...surgery,date_from:"2024-02-30"},apiKey)).status,403);
+   assert.equal((await call("/inherited/aggregate",{...surgery,equals:[]},apiKey)).status,403);
+   assert.equal((await call("/inherited/aggregate",{...surgery,group_by:"patient_name"},apiKey)).status,403);
+   assert.equal((await call("/inherited/aggregate",{...revenue,sum_field:"api_secret"},apiKey)).status,403);
+   invalidIndex=true;const unindexed=await call("/inherited/aggregate",revenue,apiKey);assert.equal(unindexed.status,403);const advice=await unindexed.json();assert.equal(advice.code,"summary_index_required");assert.equal(advice.max_chunk_days,31);invalidIndex=false;
+   denyProfile=true;const unavailable=await call("/inherited/aggregate",revenue,apiKey);assert.equal(unavailable.status,403);assert.equal((await unavailable.json()).code,"summary_index_unavailable");denyProfile=false;
+   assert.equal(calls.filter(x=>x.kind==="aggregate").length,prior);
+   invalidIndex=true;denyProfile=true;const smallOne=await call("/inherited/aggregate",{...revenue,date_from:"2026-11-01",date_to_exclusive:"2026-12-01"},apiKey);assert.equal(smallOne.status,200);const smallTwo=await call("/inherited/aggregate",{...revenue,date_from:"2026-12-01",date_to_exclusive:"2026-12-16"},apiKey);assert.equal(smallTwo.status,200);const first=await smallOne.json(),second=await smallTwo.json();assert.equal(first.groups[0].total+second.groups[0].total,2500.5);invalidIndex=false;denyProfile=false;
+   denyAggregate=true;assert.equal((await call("/inherited/aggregate",revenue,apiKey)).status,403);denyAggregate=false;
+   privateGroup=true;assert.equal((await call("/inherited/aggregate",revenue,apiKey)).status,403);privateGroup=false;
+   assert.equal((await call("/inherited/aggregate",{...revenue,date_from:"2024-02-29",date_to_exclusive:"2027-02-28"},apiKey)).status,200);
+   assert.equal((await call("/inherited/aggregate",{...revenue,date_from:"2024-02-29",date_to_exclusive:"2027-03-01"},apiKey)).status,403);
+   assert.equal((await call("/inherited/read",{doctype:"Sales Invoice",fields:["name"],limit:101},apiKey)).status,400);
+   assert.equal((await call("/inherited/read",{doctype:"Sales Invoice",fields:["name"],date_field:"posting_date",...window},apiKey)).status,403);
+   assert.equal((await call("/inherited/count",{doctype:"Sales Invoice",all_time:true},apiKey)).status,403);
+   await call("/admin/change",{id:user.id,action:"policy",policy:[]});
+   assert.equal((await call("/inherited/aggregate",revenue,apiKey)).status,403);
  }finally{globalThis.fetch=original;}
 });
