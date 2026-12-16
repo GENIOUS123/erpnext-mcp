@@ -264,7 +264,7 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
  env.MANAGED_STORE={idFromName:x=>x,get:()=>({fetch:(input,init)=>store.fetch(new Request(input,init))})};
  let profileReads=0,aggregateReads=0,linkReads=0,missingLink=false,privateGroup=false,indexed=true,tableRows=90000,denyTarget=false,overflow=false,silentCap=false,wrongMetadata=false;
  const field=(fieldname,fieldtype,options)=>({fieldname,fieldtype,options});
- const meta={"Sales Invoice":[field("posting_date","Date"),field("grand_total","Currency"),field("business_unit","Link","Business Unit"),field("territory","Link","Territory"),field("patient","Link","Patient"),field("mobile_no","Data")],"Business Unit":[field("territory","Link","Territory"),field("company","Link","Company")],"Territory":[field("company","Link","Company"),field("status","Select")]};
+ const meta={"Sales Invoice":[field("posting_date","Date"),field("grand_total","Currency"),field("business_unit","Link","Business Unit"),field("territory","Link","Territory"),field("patient","Link","Patient"),field("sales_partner","Link","Sales Partner"),field("mobile_no","Data")],"Business Unit":[field("territory","Link","Territory"),field("company","Link","Company")],"Territory":[field("company","Link","Company"),field("status","Select")]};
  globalThis.fetch=async(url,opts)=>{
   const u=new URL(url),dt=u.searchParams.get("doctype");assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");
   if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
@@ -304,6 +304,9 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
   const result=await joined.json();assert.deepEqual(result.groups,[{territory:"Nagaon",total:350.25}]);assert.equal(result.complete,true);assert.ok(!JSON.stringify(result).includes("9999999999"));assert.ok(!JSON.stringify(result).includes("Unit A"));
   const two=await execute({...q,group_by:"company",joins:[...q.joins,{link_field:"territory",doctype:"Territory"}]});assert.equal(two.status,200);assert.deepEqual((await two.json()).groups,[{company:"ERC",total:350.25}]);
   const previous=aggregateReads;
+  const typo=await execute({...q,joins:[],group_by:"territroy"});assert.equal(typo.status,403);
+  const recovery=await typo.json();assert.equal(recovery.code,"managed_schema_repair_required");assert.equal(recovery.retryable,true);assert.equal(recovery.next_action,"discover_and_retry_equivalent");assert.ok(recovery.approved_choices.includes("territory"));assert.ok(!recovery.approved_choices.includes("sales_partner"));assert.ok(!JSON.stringify(recovery).includes("mobile_no"));assert.equal(recovery.aggregate_executed,false);
+  const denied=await execute({...q,joins:[],group_by:"sales_partner"});assert.equal(denied.status,403);const blocked=await denied.json();assert.equal(blocked.code,"managed_policy_denied");assert.equal(blocked.retryable,false);assert.equal(blocked.max_retries,0);assert.equal(blocked.next_action,"stop_and_explain");assert.equal(aggregateReads,previous);
   for(const input of [{...q,joins:[{link_field:"patient",doctype:"Patient"}]},{...q,group_by:"mobile_no"},{...q,sum_field:"mobile_no"},{...q,sql:"SELECT 1"},{...q,joins:[{link_field:"business_unit",doctype:"Business Unit"},{link_field:"territory",doctype:"Business Unit"}]},{...q,date_from:"2020-01-01"}])assert.ok((await execute(input)).status>=400);
   assert.equal(aggregateReads,previous);
   wrongMetadata=true;assert.equal((await execute(q)).status,403);wrongMetadata=false;
@@ -316,7 +319,13 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
   indexed=false;assert.equal((await execute(q)).status,200);tableRows=100001;assert.equal((await execute(q)).status,403);tableRows=90000;assert.equal((await execute({...q,date_from:"2026-10-01"})).status,403);indexed=true;
   // Real MCP discovery and automatic execution, not just Durable Object paths.
   const rpc=async(method,params)=>{const r=await worker.fetch(new Request(origin+"/managed/mcp",{method:"POST",headers:{Authorization:"Bearer "+apiKey,Accept:"application/json, text/event-stream","Content-Type":"application/json","MCP-Protocol-Version":"2025-03-26"},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}),env);const raw=await r.text();assert.equal(r.status,200,raw);return JSON.parse(r.headers.get("content-type")?.includes("text/event-stream")?raw.split("\n").find(l=>l.startsWith("data:")).slice(5):raw);};
+  const initialized=await rpc("initialize",{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"synthetic-analytics",version:"1.0"}});
+  assert.match(initialized.result.instructions,/work like a data analyst/);
   const list=await rpc("tools/list",{});assert.equal(list.result.tools.length,9);assert.ok(list.result.tools.find(t=>t.name==="erp_managed_universal_read").description.includes("PREFERRED"));
+  const bad=await rpc("tools/call",{name:"erp_managed_universal_read",arguments:{...q,joins:[],group_by:"territroy"}});
+  assert.equal(bad.result.isError,true);const hint=JSON.parse(bad.result.content[0].text);assert.equal(hint.retryable,true);assert.equal(hint.discovery_tool,"erp_describe_doctype");
+  const discovery=await rpc("tools/call",{name:hint.discovery_tool,arguments:hint.discovery_arguments});assert.ok(JSON.parse(discovery.result.content[0].text).group_fields.includes("territory"));
+  const repaired=await rpc("tools/call",{name:hint.retry_tool,arguments:{...q,joins:[],group_by:"territory"}});assert.ok(!repaired.result.isError);assert.equal(JSON.parse(repaired.result.content[0].text).complete,true);
   const reply=await rpc("tools/call",{name:"erp_managed_universal_read",arguments:q});assert.ok(!reply.error&&!reply.result.isError,JSON.stringify(reply));assert.deepEqual(JSON.parse(reply.result.content[0].text).groups,[{territory:"Nagaon",total:350.25}]);
   await call("/admin/change",{id:user.id,action:"policy",policy:[]});assert.equal((await execute(q)).status,403);
   assert.ok(linkReads>0);
