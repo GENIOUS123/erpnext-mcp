@@ -66,7 +66,7 @@ export function planInherited(input:ListRequest,available:string[],filterable=av
   const validName=(v:string)=>v.length>0&&v.length<=140&&!/[\u0000-\u001f]/.test(v);
   if((input.name!==undefined&&!validName(input.name))||(input.after_name!==undefined&&!validName(input.after_name)))throw Error("Invalid record name");
   const limit=input.name?1:(input.limit??25);
-  if(!Number.isInteger(limit)||limit<1||limit>25)throw Error("Invalid limit");
+  if(!Number.isInteger(limit)||limit<1||limit>100)throw Error("Invalid limit");
   const filters:unknown[][]=[];
   if(input.name)filters.push(["name","=",input.name]);
   if(input.after_name)filters.push(["name",">",input.after_name]);
