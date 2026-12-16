@@ -33,9 +33,9 @@ const adminRedirect=(location:string,cookie?:string)=>new Response(null,{status:
 const accountView=({encrypted,hash,...visible}:Account)=>visible;
 const credential=z.object({key:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/),secret:z.string().regex(/^[A-Za-z0-9_-]{8,128}$/)}).strict();
 const registration=z.object({name:z.string().trim().min(1).max(120),erpUser:z.string().email().max(254),claudeEmail:z.string().email().max(254),credentials:credential,policy:z.unknown(),days:z.number().int().min(1).max(365)}).strict();
-class ErpHttpError extends Error {constructor(readonly status:number){super("ERP rejected request");}}
-class ErpConnectionError extends Error {constructor(readonly code:"erp_timeout"|"erp_connection_failed"|"erp_response_invalid"|"erp_response_too_large"|"erp_response_interrupted"){super(code);}}
-async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={}){
+class ErpHttpError extends Error {constructor(readonly status:number,readonly stage:string){super("ERP rejected request");}}
+class ErpConnectionError extends Error {constructor(readonly code:"erp_timeout"|"erp_connection_failed"|"erp_response_invalid"|"erp_response_too_large"|"erp_response_interrupted",readonly stage="erp_request"){super(code);}}
+async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={},maxBytes=150000,stage="erp_request"){
   const base=new URL(env.ERP_ORIGIN);
   if(base.origin!=="https://erp.erchms.com"||base.href!==base.origin+"/")throw Error("ERP origin not configured");
   const url=new URL(path,base);Object.entries(params).forEach(([k,v])=>url.searchParams.set(k,v));
@@ -47,28 +47,28 @@ async function erp(env:Env,creds:Cred,path:string,params:Record<string,string>={
     // Manual mode still refuses redirects and never forwards ERP credentials.
     let r:Response;
     try{r=await fetch(url.toString(),{method:"GET",headers:{Authorization:"token "+creds.key+":"+creds.secret,Accept:"application/json"},redirect:"manual",signal:controller.signal});}
-    catch{throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_connection_failed");}
-    if(!r.ok){try{await r.body?.cancel();}catch{}throw new ErpHttpError(r.status);}
-    if(!r.body)throw new ErpConnectionError("erp_response_invalid");
+    catch{throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_connection_failed",stage);}
+    if(!r.ok){try{await r.body?.cancel();}catch{}throw new ErpHttpError(r.status,stage);}
+    if(!r.body)throw new ErpConnectionError("erp_response_invalid",stage);
     const reader=r.body.getReader();let total=0;const chunks:Uint8Array[]=[];let finished=false;
     try{
-      while(true){const {done,value}=await reader.read();if(done){finished=true;break;}total+=value.byteLength;if(total>150000)throw new ErpConnectionError("erp_response_too_large");chunks.push(value);}
-    }catch(e){if(e instanceof ErpConnectionError)throw e;throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_response_interrupted");}
+      while(true){const {done,value}=await reader.read();if(done){finished=true;break;}total+=value.byteLength;if(total>maxBytes)throw new ErpConnectionError("erp_response_too_large",stage);chunks.push(value);}
+    }catch(e){if(e instanceof ErpConnectionError)throw e;throw new ErpConnectionError(controller.signal.aborted?"erp_timeout":"erp_response_interrupted",stage);}
     finally{if(!finished){try{await reader.cancel();}catch{}}reader.releaseLock();}
     const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length;}
-    try{return JSON.parse(new TextDecoder().decode(bytes));}catch{throw new ErpConnectionError("erp_response_invalid");}
+    try{return JSON.parse(new TextDecoder().decode(bytes));}catch{throw new ErpConnectionError("erp_response_invalid",stage);}
   }finally{clearTimeout(timer);}
 }
 async function verifyUser(env:Env,creds:Cred,user:string){const r=await erp(env,creds,"/api/method/frappe.auth.get_logged_user");if(r.message!==user)throw Error("ERP credentials do not match the selected user");}
-const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),limit:z.number().int().min(1).max(25).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
+const inheritedInput=z.object({doctype:z.string().min(1).max(80),fields:z.array(z.string()).min(1).max(16),name:z.string().min(1).max(140).optional(),after_name:z.string().min(1).max(140).optional(),limit:z.number().int().min(1).max(100).default(25),equals:z.array(z.tuple([z.string(),z.union([z.string().max(140),z.number(),z.boolean()])])).max(4).default([])}).strict();
 const schemaInput=z.object({doctype:z.string().min(1).max(80)}).strict();
 async function inheritedMetadata(env:Env,creds:Cred,doctype:string) {
   safeDoctype(doctype);
   // First check actual ERP read permission for the requested DocType. Never
   // hand out metadata from a DocType whose records cannot be listed by this user.
-  const probe=await erp(env,creds,"/api/resource/"+encodeURIComponent(doctype),{fields:'["name"]',limit_page_length:"1",limit_start:"0",order_by:"name asc"});
+  const probe=await erp(env,creds,"/api/resource/"+encodeURIComponent(doctype),{fields:'["name"]',limit_page_length:"1",limit_start:"0",order_by:"name asc"},150000,"doctype_permission_probe");
   if(!Array.isArray(probe.data)||probe.data.length>1)throw Error("Read permission could not be verified");
-  const meta=await erp(env,creds,"/api/method/frappe.desk.form.load.getdoctype",{doctype});
+  const meta=await erp(env,creds,"/api/method/frappe.desk.form.load.getdoctype",{doctype},2*1024*1024,"doctype_metadata");
   return {fields:metadataFields(doctype,meta),filterable:metadataFields(doctype,meta,true)};
 }
 const toolInput=z.object({doctype:z.enum(["Camp","Pre Camp"]),name:z.string().min(1).max(140),fields:z.array(z.string()).min(1).max(8)}).strict();
@@ -84,7 +84,7 @@ export class ManagedStore {
  private async budget(id:string){
    const minute=Math.floor(Date.now()/60000);return this.state.storage.transaction(async tx=>{
      const k="rate:"+id;const r=await tx.get<{minute:number;n:number}>(k);const n=r?.minute===minute?r.n:0;
-     if(n>=20)return false;await tx.put(k,{minute,n:n+1});return true;
+     if(n>=40)return false;await tx.put(k,{minute,n:n+1});return true;
    });
  }
  async fetch(req:Request):Promise<Response>{
@@ -169,12 +169,12 @@ export class ManagedStore {
     }
     const a=await this.authorized(req.headers.get("Authorization"));if(!a)return deny();
     if(path==="/auth")return json({ok:true});
-    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
+    if(path==="/capabilities")return json({readOnly:true,policy:a.policy,limits:{max_rows:isInherited(a.policy)?100:1,default_rows:isInherited(a.policy)?25:1,reads_per_minute:40,global_concurrency:4,metadata_max_bytes:2097152,record_max_bytes:150000},scope:isInherited(a.policy)?"Inherit current ERP account read permissions for ordinary listable DocTypes, with protected DocTypes/fields excluded and bounded queries.":"Only explicitly approved fields and exact named camp records; no patient, HR, accounts, writes or arbitrary queries"});
     if(!["/read","/inherited/read","/inherited/schema"].includes(path))return json({error:"Not found"},404);
-    if(this.inFlight>=2)return json({error:"Managed request limit reached"},429);
+    if(this.inFlight>=4)return json({error:"Managed concurrency limit reached. Run fewer simultaneous calls and retry.",code:"concurrency_limit",retry_after_seconds:3},429);
     this.inFlight++;
     try{
-      if(!await this.budget(a.id))return json({error:"Managed request limit reached"},429);
+      if(!await this.budget(a.id))return json({error:"Managed per-user rate limit reached (40 reads per minute). Wait before retrying.",code:"user_rate_limit",retry_after_seconds:60-Math.floor(Date.now()/1000)%60},429);
       if(path!=="/read"){
         if(!isInherited(a.policy))throw Error("Inherited permission mode not enabled");
         const creds=credential.parse(await open(this.env.MANAGED_ENCRYPTION_KEY,a.id,a.encrypted));
@@ -186,7 +186,7 @@ export class ManagedStore {
         }else{
           const v=inheritedInput.parse(await req.json());const {fields,filterable}=await inheritedMetadata(this.env,creds,v.doctype);
           const q=planInherited(v,fields,filterable);
-          const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(q.doctype),{fields:JSON.stringify(q.fetchFields),filters:JSON.stringify(q.filters),limit_page_length:String(q.limit),limit_start:"0",order_by:"name asc"});
+          const r=await erp(this.env,creds,"/api/resource/"+encodeURIComponent(q.doctype),{fields:JSON.stringify(q.fetchFields),filters:JSON.stringify(q.filters),limit_page_length:String(q.limit),limit_start:"0",order_by:"name asc"},150000,"record_list");
           if(!Array.isArray(r.data)||r.data.length>q.limit||r.data.some((row:any)=>!row||typeof row.name!=="string"||(v.name&&row.name!==v.name)))throw Error("Invalid ERP response");
           const records=r.data.map((row:Record<string,unknown>)=>Object.fromEntries(q.fields.filter(f=>Object.hasOwn(row,f)&&(row[f]===null||["string","number","boolean"].includes(typeof row[f]))).map(f=>[f,row[f]])));
           result={doctype:q.doctype,records,count_returned:records.length,next_after_name:!v.name&&records.length===q.limit?r.data.at(-1)?.name:null,readOnly:true,permission_enforced_by:"ERPNext",scope:"Current ERP user permissions; protected fields excluded"};
@@ -213,7 +213,12 @@ export class ManagedStore {
       await this.state.storage.transaction(async tx=>{const current=await tx.get<Account>("u:"+a.id);if(current?.revision===a.revision){current.lastUsed=Date.now();await tx.put("u:"+a.id,current);}});
       const final=await this.authorized(req.headers.get("Authorization"));if(!final||final.revision!==a.revision)throw Error("Access changed");
       return json({doctype:v.doctype,records,scope:a.policy.find(p=>p.doctype===v.doctype)?.allTerritories?"All approved ERP-visible territories":"Restricted territories",readOnly:true});
-    }catch{await this.audit("read_denied",a.id);return json({error:"Read rejected by policy or ERP"},403);}finally{this.inFlight--;}
+    }catch(e){
+      await this.audit("read_denied",a.id);
+      if(e instanceof ErpHttpError)return json({error:e.status===401||e.status===403?"ERP rejected the current user's request. Check their actual ERP permissions.":"ERP request failed (HTTP "+e.status+").",code:"erp_http_error",stage:e.stage,erp_status:e.status},e.status===401||e.status===403?403:502);
+      if(e instanceof ErpConnectionError)return json({error:e.code==="erp_response_too_large"?(e.stage==="doctype_metadata"?"ERP DocType metadata exceeds the 2 MiB limit.":"ERP record response exceeds 150 KB. Retry with fewer fields or rows."):"ERP connection or response failed.",code:e.code,stage:e.stage},502);
+      return json({error:"Read rejected by managed policy, unsupported fields or invalid input.",code:"managed_policy_or_input"},403);
+    }finally{this.inFlight--;}
    }catch{return json({error:"Request rejected. Check configuration, credentials and policy."},400);}
  }
 }
@@ -225,7 +230,7 @@ export default {
    if(!env.MANAGED_PUBLIC_ORIGIN||url.origin!==env.MANAGED_PUBLIC_ORIGIN)return json({error:"Unknown origin"},404);
    const stub=env.MANAGED_STORE.get(env.MANAGED_STORE.idFromName("managed-v1"));
    const internal=(p:string,method="GET",body?:unknown)=>stub.fetch("https://internal"+p,{method,headers:{"Content-Type":"application/json",Authorization:req.headers.get("Authorization")||""},...(body===undefined?{}:{body:JSON.stringify(body)})});
-   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-erp-fetch-compat",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
+   if(path==="/managed/health")return json({status:"ok",build:"managed-key-v2-large-metadata",read_only:true,tools:TOOLS,admin_auth_mode:env.MANAGED_ADMIN_AUTH_MODE==="password"?"password":!env.MANAGED_ADMIN_AUTH_MODE||env.MANAGED_ADMIN_AUTH_MODE==="access"?"access":"invalid",admin_login_ready:loginEnabled(env),admin_login_issue:adminLoginIssue(env)});
    // Root applies only to this separately deployed managed Worker.
    if((path==="/"||path==="/managed")&&req.method==="GET")return adminRedirect("/managed/admin");
    if(path==="/managed/admin"||path.startsWith("/managed/admin/")){
@@ -270,7 +275,7 @@ export default {
       s.registerTool(TOOLS[1],{description:"Approved data coverage and restrictions",inputSchema:z.object({}),annotations:metadata},async()=>{const r=await internal("/capabilities");return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[2],{description:"Read an exact named Camp or Pre Camp record, within approved fields and assigned territory. No arbitrary SQL, listing or writes.",inputSchema:toolInput,annotations:metadata},async(v)=>{const r=await internal("/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
       s.registerTool(TOOLS[3],{description:"Inherited ERP permission mode only: discover safe scalar fields for a readable ordinary DocType. No credentials, raw metadata or scripts.",inputSchema:schemaInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/schema","POST",v);return {...out(await r.json()),isError:!r.ok};});
-      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact name, cursor, or up to four equality filters; at most 25 rows. No SQL, write methods, linked child tables, protected data or aggregate queries.",inputSchema:inheritedInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
+      s.registerTool(TOOLS[4],{description:"Inherited mode only: read any ordinary ERP-permitted DocType using the user's own ERP credentials. Select explicit safe fields, optionally exact name, cursor, or up to four equality filters; at most 100 rows (default 25, 150 KB response cap). Use the exact ERP DocType name, e.g. Camp Event Details. No SQL, write methods, linked child tables, protected data or aggregate queries.",inputSchema:inheritedInput,annotations:metadata},async(v)=>{const r=await internal("/inherited/read","POST",v);return {...out(await r.json()),isError:!r.ok};});
       return s;
    });
    return handler.fetch(req);

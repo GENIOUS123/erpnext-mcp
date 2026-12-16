@@ -26,7 +26,7 @@ server script is changed. The managed configuration has no production route.
 - The claimed Claude email is for admin inventory only: possession of the
   API key authenticates the request. It is not a verified binding to Claude.
 - Strongly consistent Durable Object store, revision rechecks before returning
-  ERP data, two global concurrent reads, 20 reads/user/minute, 8-second ERP
+  ERP data, four global concurrent reads, 40 reads/user/minute, 8-second ERP
   request timeouts, bounded single-record response. Upstream timeout is not
   a MariaDB cancellation guarantee.
 - Audit metadata only, no record content or credential values. The pilot UI
@@ -136,7 +136,7 @@ to ERP roles and record/field permissions. It rejects protected security/system
 DocTypes, known secret-like fields, Password and attachment fields, hidden or
 non-scalar fields, raw metadata and arbitrary SQL or methods. Higher permission
 level fields are not accepted as equality filters. Exact name and bounded
-name-cursor listing (max 25 rows), up to four safe equality filters, no joins,
+name-cursor listing (default 25, max 100 rows; record response capped at 150 KB), up to four safe equality filters, no joins,
 arbitrary aggregation, Single/child table direct reads or report execution.
 Metadata or permission rejection fails closed. This is not a guarantee that
 every permitted field or DocType is supported; unusual schemas, ERP Desk metadata
@@ -144,3 +144,5 @@ access, custom fields and protected content may be rejected. Fields with generic
 names cannot be guaranteed free of sensitive values; approve scope accordingly.
 For clinical/employee/accounting data, ensure the ERP account is explicitly
 authorized and the organization's policy permits disclosure to the AI provider.
+
+Metadata retrieval has a separate 2 MiB response cap; only projected field names leave the Worker. Use real DocType names (e.g. Camp Event Details) in inherited mode; legacy restricted policies are unchanged. Every read still uses current ERP identity and permissions.
