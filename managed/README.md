@@ -156,3 +156,5 @@ This is data minimization and defense in depth, not a formal guarantee of anonym
 For every future managed console/API/report script, follow AGENTS.md. Do not export or print personal records or use permission-bypassing query methods.
 
 Inherited users can use erp_count_records for a permission-aware total without fetching personal values: explicitly request all_time=true for an unfiltered total, or a 1–31 day creation window with safe equality filters. The backend uses count(name) internally and returns only the number and scope. Only one count can run at once globally; the 8-second upstream timeout is not a database cancellation guarantee. Generic reports, joins, and SUM/GROUP BY are still not exposed. Future reviewed internal calculations can use protected identifiers without returning them to agents.
+
+Patient name, patient ID, MRD ID/number, MRN and UHID are specifically excluded; Patient primary keys remain internal and only encrypted cursor tokens may cross the connector.
