@@ -7,6 +7,9 @@
 - V6 accepts COUNT/SUM and one approved business grouping; selecting an exact date or datetime is not calendar bucketing. V7 offers day, Monday-based week, calendar month/year with clipped endpoints and at most 12 buckets per request. Larger trends use disjoint requests. Results have no implicit grand total; never sum distinct counts.
 - V7 exact count distinct is limited to the metadata-approved business dimensions and the primary key (internal count only). Other identity fields and distinct joins fail closed. No new raw rows, SQL, write methods, or privileges exposed. Live Frappe aggregate-expression validation remains required.
 
+## Safe main-branch deployment and activation
+The candidate ships with V7 activation OFF by default. In that mode the Worker retains the legacy profile endpoint and COUNT/SUM schema; time series, distinct and the queue are disabled. No production ERP dependency is introduced by merging. After staging checks and explicit activation approval, set the managed Worker environment variable `MANAGED_V7_ENABLED=true` (not personal Worker). Verify health reports `v7_enabled: true`. Never switch to legacy on a permission error; profile selection is explicit at configuration time.
+
 ## Candidate setup, staging only after review
 1. Install new API Server Script `erp_mcp_managed_table_profile` using the matching repository file, Guest OFF. Retain personal API `erp_mcp_table_profile` unchanged. Verify installed Frappe v14 safe_exec supports the metadata and permission-aware APIs. Do not enable production guest access.
 2. Verify real Camp Event Details and Sales Order date fields, actual indexes, cardinality and permitted fields using the intended managed user and a differently scoped user. The new profile only returns eligible requested date prefixes and approximate size. No business-row SQL. Do not change indexes without migration review.

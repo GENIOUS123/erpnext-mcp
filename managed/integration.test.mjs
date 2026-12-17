@@ -4,7 +4,7 @@ import worker, {ManagedStore} from "./.integration-bundle.mjs";
 const clone=x=>x===undefined?undefined:structuredClone(x);
 function storage(){const m=new Map();const db={get:async k=>clone(m.get(k)),put:async(k,v)=>m.set(k,clone(v)),delete:async k=>m.delete(k),list:async opts=>new Map([...m].filter(([k])=>k.startsWith(opts.prefix)).slice(0,opts.limit).map(([k,v])=>[k,clone(v)])),transaction:async fn=>fn(db)};return {db,m};}
 test("managed end-to-end with mocked ERP: provisioning, isolation, revocation, scope, no credential disclosure",async()=>{
- const {db,m}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db,m}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const s=new ManagedStore({storage:db},env);const original=globalThis.fetch;let outOfScope=false,expected="pilot@example.test",erpCalls=0;
  globalThis.fetch=async (url,opts)=>{erpCalls++;assert.equal(opts.method,"GET");const u=new URL(url);assert.equal(u.origin,env.ERP_ORIGIN);assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");if(u.pathname.endsWith("get_logged_user"))return Response.json({message:expected});assert.equal(u.pathname,"/api/resource/Camp");assert.deepEqual(JSON.parse(u.searchParams.get("filters")),[["name","=","CMP-DEMO"],["territory","in",["Nagaon"]]]);return Response.json({data:[{name:"CMP-DEMO",territory:outOfScope?"Silchar":"Nagaon",unapproved:"secret"}]});};
  const call=(path,body,key)=>s.fetch(new Request("https://internal"+path,{method:body===undefined?"GET":"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})}));
@@ -30,7 +30,7 @@ test("managed end-to-end with mocked ERP: provisioning, isolation, revocation, s
 
 test("managed admin login: missing config, protected page, origin, session cookie, rotation, logout and rate limit",async()=>{
  const {db,m}=storage();const origin="https://managed.example.test";
- const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ADMIN_AUTH_MODE:"password",MANAGED_ADMIN_USERNAME:"admin",MANAGED_ADMIN_PASSWORD:"unit-test-only-strong-password-123"};
+ const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ADMIN_AUTH_MODE:"password",MANAGED_ADMIN_USERNAME:"admin",MANAGED_ADMIN_PASSWORD:"unit-test-only-strong-password-123"};
  const store=new ManagedStore({storage:db},env);
  env.MANAGED_STORE={idFromName:x=>x,get:()=>({fetch:(input,init)=>store.fetch(new Request(input,init))})};
  const request=(path,init={})=>worker.fetch(new Request(origin+path,init),env);
@@ -62,7 +62,7 @@ test("managed admin login: missing config, protected page, origin, session cooki
 });
 
 test("inherited read-only: use actual user permissions, project fields, deny writes, switch policy without changing key",async()=>{
- const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const s=new ManagedStore({storage:db},env);const original=globalThis.fetch;let denied=false,reads=0,paths=[],metadataSize=1113737,largeRecords=false;
  globalThis.fetch=async(url,opts)=>{const u=new URL(url);paths.push(u.pathname);assert.equal(opts.method,"GET");assert.equal(opts.headers.Authorization,"token fake_key_123:fake_secret_123");
    if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
@@ -93,7 +93,7 @@ test("inherited read-only: use actual user permissions, project fields, deny wri
 });
 
 test("provisioning returns safe actionable diagnostics without exposing credentials",async()=>{
- const {db,m}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db,m}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env), original=globalThis.fetch, good=env.MANAGED_ENCRYPTION_KEY;
  const form={name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90};
  const call=async(body=form)=>{const r=await store.fetch(new Request("https://internal/admin/create",{method:"POST",body:JSON.stringify(body)}));const result=await r.json();assert.ok(!JSON.stringify(result).includes(form.credentials.secret));return {status:r.status,...result};};
@@ -118,7 +118,7 @@ test("provisioning returns safe actionable diagnostics without exposing credenti
 });
 
 test("managed privacy retains approved patient identifiers and protects unrelated identity pagination keys",async()=>{
- const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env);const original=globalThis.fetch;
  const identity="synthetic@example.test";let recordCalls=0,rangedCalls=0;
  globalThis.fetch=async(url,opts)=>{
@@ -168,7 +168,7 @@ test("managed privacy retains approved patient identifiers and protects unrelate
 });
 
 test("V5 three-year summaries: indexed surgery COUNT and revenue SUM, 500 group boundary, unchanged raw limits",async()=>{
- const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
  const calls=[];let rows=2,denyProfile=false,denyAggregate=false,invalidIndex=false,privateGroup=false;
  const common=[{fieldname:"business_unit",label:"Business Unit",fieldtype:"Link",options:"Business Unit"},{fieldname:"territory",fieldtype:"Link",options:"Territory"},{fieldname:"patient_name",fieldtype:"Data"},{fieldname:"mobile_no",fieldtype:"Data"}];
@@ -228,7 +228,7 @@ test("V5 three-year summaries: indexed surgery COUNT and revenue SUM, 500 group 
 
 test("published MCP tool schemas use portable object tuple-tail schemas without widening validation",async()=>{
  const origin="https://managed.example.test",calls=[];
- const env={MANAGED_PUBLIC_ORIGIN:origin,MANAGED_STORE:{idFromName:x=>x,get:()=>({fetch:async(input,init)=>{
+ const env={MANAGED_V7_ENABLED:"true",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_STORE:{idFromName:x=>x,get:()=>({fetch:async(input,init)=>{
    const path=new URL(input).pathname;
    if(path==="/auth")return Response.json({ok:true});
    calls.push({path,body:JSON.parse(init.body)});
@@ -259,7 +259,7 @@ test("published MCP tool schemas use portable object tuple-tail schemas without 
 
 test("V6 preferred universal analytics always plans, joins only permitted business master records, and fails closed",async()=>{
  const {db}=storage(),origin="https://managed.example.test";
- const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_PUBLIC_ORIGIN:origin,MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
  env.MANAGED_STORE={idFromName:x=>x,get:()=>({fetch:(input,init)=>store.fetch(new Request(input,init))})};
  let profileReads=0,aggregateReads=0,linkReads=0,missingLink=false,privateGroup=false,indexed=true,tableRows=90000,denyTarget=false,overflow=false,silentCap=false,wrongMetadata=false;
@@ -327,6 +327,10 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
   const discovery=await rpc("tools/call",{name:hint.discovery_tool,arguments:hint.discovery_arguments});assert.ok(JSON.parse(discovery.result.content[0].text).group_fields.includes("territory"));
   const repaired=await rpc("tools/call",{name:hint.retry_tool,arguments:{...q,joins:[],group_by:"territory"}});assert.ok(!repaired.result.isError);assert.equal(JSON.parse(repaired.result.content[0].text).complete,true);
   const reply=await rpc("tools/call",{name:"erp_managed_universal_read",arguments:q});assert.ok(!reply.error&&!reply.result.isError,JSON.stringify(reply));assert.deepEqual(JSON.parse(reply.result.content[0].text).groups,[{territory:"Nagaon",total:350.25}]);
+  delete env.MANAGED_V7_ENABLED;
+  const legacyList=await rpc("tools/list",{});assert.equal(legacyList.result.tools.length,9);assert.ok(!legacyList.result.tools.some(t=>t.name==="erp_managed_time_series"));
+  assert.deepEqual(legacyList.result.tools.find(t=>t.name==="erp_managed_universal_read").inputSchema.properties.metric.enum,["count","sum"]);
+  env.MANAGED_V7_ENABLED="true";
   await call("/admin/change",{id:user.id,action:"policy",policy:[]});assert.equal((await execute(q)).status,403);
   assert.ok(linkReads>0);
  }finally{globalThis.fetch=original;}
@@ -334,7 +338,7 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
 
 
 test("V7 dynamic camp and order MIS, distinct fields, calendar windows, bounded concurrent work and denied access",async()=>{
- const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const {db}=storage();const env={MANAGED_V7_ENABLED:"true",ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
  const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
  let active=0,maxActive=0,denied=false,failDate=null;const requests=[];
  globalThis.fetch=async(url,opts)=>{
@@ -344,6 +348,7 @@ test("V7 dynamic camp and order MIS, distinct fields, calendar windows, bounded 
    if(u.pathname.startsWith("/api/resource/"))return denied?new Response(null,{status:403}):Response.json({data:[]});
    if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:dt,fields:[{fieldname:"event_date",fieldtype:"Date"},{fieldname:"transaction_date",fieldtype:"Date"},{fieldname:"territory",fieldtype:"Link",options:"Territory"},{fieldname:"grand_total",fieldtype:"Currency"},{fieldname:"patient",fieldtype:"Link",options:"Patient"}]}]});
    if(u.pathname.endsWith("erp_mcp_managed_table_profile"))return Response.json({message:{doctype:dt,approximate_rows:200000,indexes:[{columns:[u.searchParams.get("date_field")]}]}});
+   if(u.pathname.endsWith("erp_mcp_table_profile"))return Response.json({message:{doctype:dt,approximate_rows:200000,indexes:[{columns:["transaction_date"]}]}});
    if(u.pathname.endsWith("frappe.client.get_list")){
       const fields=JSON.parse(u.searchParams.get("fields")),filters=JSON.parse(u.searchParams.get("filters"));
       requests.push({dt,fields,filters});active++;maxActive=Math.max(active,maxActive);
@@ -375,5 +380,9 @@ test("V7 dynamic camp and order MIS, distinct fields, calendar windows, bounded 
    failDate="2026-11-01";const failure=await call("/inherited/series",trend,apiKey);assert.equal(failure.status,403);assert.equal((await failure.json()).buckets,undefined);failDate=null;
    assert.equal((await call("/inherited/series",{...trend,date_from:"2025-01-01"},apiKey)).status,403);
    denied=true;assert.equal((await call("/inherited/universal",order,apiKey)).status,403);denied=false;
+   delete env.MANAGED_V7_ENABLED;
+   assert.equal((await call("/inherited/universal",order,apiKey)).status,200);
+   assert.equal((await call("/inherited/series",trend,apiKey)).status,403);
+   assert.equal((await call("/inherited/aggregate",distinct,apiKey)).status,400);
  }finally{globalThis.fetch=original;}
 });
