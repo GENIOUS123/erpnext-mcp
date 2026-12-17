@@ -143,14 +143,15 @@ test("managed privacy retains approved patient identifiers and protects unrelate
  try{
    const form={name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90};
    const {apiKey}=await (await call("/admin/create",form)).json();
-   const schema=await (await call("/inherited/schema",{doctype:"Patient"},apiKey)).json();assert.ok(!schema.fields.includes("custom_mobile"));
+   const schema=await (await call("/inherited/schema",{doctype:"Patient"},apiKey)).json();assert.ok(!schema.fields.includes("custom_mobile"));assert.ok(!schema.fields.includes("patient_name"));assert.ok(!schema.fields.includes("mrd_id"));
    assert.equal((await call("/inherited/read",{doctype:"Patient",fields:["custom_mobile"]},apiKey)).status,403);
+   assert.equal((await call("/inherited/read",{doctype:"Patient",fields:["patient_name"]},apiKey)).status,403);
    assert.equal((await call("/inherited/read",{doctype:"Patient",fields:["status"],name:identity},apiKey)).status,403);
-   const q={doctype:"Patient",fields:["name","status","patient_name","mrd_id","reference"],limit:1};
+   const q={doctype:"Patient",fields:["name","status","reference"],limit:1};
    const r=await call("/inherited/read",q,apiKey);assert.equal(r.status,200);const page=await r.json();
-   assert.deepEqual(page.records,[{name:"[REDACTED]",status:"Active",patient_name:"Synthetic Patient",mrd_id:"MRD-DEMO",reference:"[REDACTED]"}]);
+   assert.deepEqual(page.records,[{name:"[REDACTED]",status:"Active",reference:"[REDACTED]"}]);
    assert.equal(page.next_after_name,undefined);assert.ok(page.next_cursor);assert.ok(!JSON.stringify(page).includes(identity));
-   const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);const nextPage=await next.json();assert.equal(nextPage.records[0].name,"SYNTHETIC-SECOND");
+   const next=await call("/inherited/read",{...q,cursor:page.next_cursor},apiKey);assert.equal(next.status,200);assert.equal(recordCalls,2);const nextPage=await next.json();assert.equal(nextPage.records[0].name,"[REDACTED]");
    assert.equal((await call("/inherited/read",{...q,cursor:"invalid.token"},apiKey)).status,403);
    const count=await call("/inherited/count",{doctype:"Patient",date_from:"2026-12-01",date_to_exclusive:"2026-12-08"},apiKey);assert.equal(count.status,200);const aggregate=await count.json();assert.equal(aggregate.total,1234567);assert.ok(!JSON.stringify(aggregate).includes(identity));assert.equal(aggregate.records,undefined);
    assert.equal((await call("/inherited/count",{doctype:"Patient",all_time:true},apiKey)).status,403);
@@ -333,9 +334,8 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
   const repaired=await rpc("tools/call",{name:hint.retry_tool,arguments:{...q,joins:[],group_by:"territory"}});assert.ok(!repaired.result.isError);assert.equal(JSON.parse(repaired.result.content[0].text).complete,true);
   const reply=await rpc("tools/call",{name:"erp_managed_universal_read",arguments:q});assert.ok(!reply.error&&!reply.result.isError,JSON.stringify(reply));assert.deepEqual(JSON.parse(reply.result.content[0].text).groups,[{territory:"Nagaon",total:350.25}]);
   delete env.MANAGED_V7_ENABLED;
-  const legacyList=await rpc("tools/list",{});assert.equal(legacyList.result.tools.length,9);assert.ok(!legacyList.result.tools.some(t=>t.name==="erp_managed_time_series"));
-  assert.deepEqual(legacyList.result.tools.find(t=>t.name==="erp_managed_universal_read").inputSchema.properties.metric.enum,["count","sum"]);
-  env.MANAGED_V7_ENABLED="true";
+  const v6List=await rpc("tools/list",{});assert.equal(v6List.result.tools.length,10);assert.ok(v6List.result.tools.some(t=>t.name==="erp_managed_time_series"));
+  assert.deepEqual(v6List.result.tools.find(t=>t.name==="erp_managed_universal_read").inputSchema.properties.metric.enum,["count","sum","count_distinct"]);
   await call("/admin/change",{id:user.id,action:"policy",policy:[]});assert.equal((await execute(q)).status,403);
   assert.ok(linkReads>0);
  }finally{globalThis.fetch=original;}
@@ -386,9 +386,54 @@ test("V7 dynamic camp and order MIS, distinct fields, calendar windows, bounded 
    assert.equal((await call("/inherited/series",{...trend,date_from:"2025-01-01"},apiKey)).status,403);
    denied=true;assert.equal((await call("/inherited/universal",order,apiKey)).status,403);denied=false;
    delete env.MANAGED_V7_ENABLED;
-   const legacyConcurrent=await Promise.all([call("/inherited/universal",order,apiKey),call("/inherited/universal",order,apiKey)]);
-   assert.deepEqual(legacyConcurrent.map(r=>r.status),[200,200]);assert.equal(maxActive,1);
-   assert.equal((await call("/inherited/series",trend,apiKey)).status,403);
-   assert.equal((await call("/inherited/aggregate",distinct,apiKey)).status,400);
+   const cap=await (await store.fetch(new Request("https://internal/capabilities",{headers:{Authorization:"Bearer "+apiKey}}))).json();
+   assert.equal(cap.limits.series_max_buckets,12);assert.equal(cap.limits.distinct_metrics,true);assert.equal(cap.limits.dynamic_profile_enabled,true);assert.equal(cap.limits.aggregate_queue_capacity,4);
+   const quarter=await call("/inherited/series",{...camp,date_grain:"quarter",date_from:"2026-02-15",date_to_exclusive:"2026-08-10"},apiKey);
+   assert.equal(quarter.status,200);
+   const qData=await quarter.json();
+   assert.deepEqual(qData.buckets.map(b=>[b.date_from,b.date_to_exclusive]),[["2026-02-15","2026-04-01"],["2026-04-01","2026-07-01"],["2026-07-01","2026-08-10"]]);
+   assert.equal(qData.partition_stats.partition_count,3);assert.ok(qData.request_id);assert.equal(typeof qData.execution_time_ms,"number");assert.equal(qData.retry_count,0);
+   assert.equal((await call("/inherited/schema",{doctype:"User"},apiKey)).status,403);
+   assert.equal((await call("/inherited/count",{doctype:"Opportunity",date_from:"2026-12-01",date_to_exclusive:"2026-12-17",equals:[["abha_id","12-3456-7890-1234"]]},apiKey)).status,403);
+ }finally{globalThis.fetch=original;}
+});
+
+test("V6 bounded aggregate queue (1 active + 4 waiting, 6th rejected) and transient 502/503 backoff retry",async()=>{
+ const {db}=storage();const env={ERP_ORIGIN:"https://erp.erchms.com",MANAGED_ENCRYPTION_KEY:Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")};
+ const store=new ManagedStore({storage:db},env),original=globalThis.fetch;
+ let active=0,maxActive=0,failTransient=0;
+ globalThis.fetch=async(url)=>{
+   const u=new URL(url),dt=u.searchParams.get("doctype");
+   if(u.pathname.endsWith("get_logged_user"))return Response.json({message:"pilot@example.test"});
+   if(u.pathname.startsWith("/api/resource/"))return Response.json({data:[]});
+   if(u.pathname.endsWith("getdoctype"))return Response.json({docs:[{name:dt,fields:[{fieldname:"posting_date",fieldtype:"Date"},{fieldname:"grand_total",fieldtype:"Currency"}]}]});
+   if(u.pathname.endsWith("erp_mcp_managed_table_profile"))return Response.json({message:{doctype:dt,approximate_rows:50000,indexes:[{columns:["posting_date"]}]}});
+   if(u.pathname.endsWith("frappe.client.get_list")){
+     if(failTransient>0){failTransient--;return new Response("bad gateway",{status:502});}
+     active++;maxActive=Math.max(active,maxActive);
+     await new Promise(r=>setTimeout(r,25));
+     active--;
+     return Response.json({message:[{total:100}]});
+   }
+   throw Error("Unexpected ERP path");
+ };
+ const call=(path,body,key)=>store.fetch(new Request("https://internal"+path,{method:"POST",headers:{...(key?{Authorization:"Bearer "+key}:{}),"Content-Type":"application/json"},body:JSON.stringify(body)}));
+ try{
+   const {apiKey}=await (await call("/admin/create",{name:"Demo",erpUser:"pilot@example.test",claudeEmail:"pilot@gmail.com",credentials:{key:"fake_key_123",secret:"fake_secret_123"},policy:{mode:"inherit_erp"},days:90})).json();
+   const q={doctype:"Sales Invoice",metric:"count",date_field:"posting_date",date_from:"2026-12-01",date_to_exclusive:"2026-12-17",equals:[]};
+   const six=await Promise.all(Array.from({length:6},()=>call("/inherited/universal",q,apiKey)));
+   const statuses=six.map(r=>r.status);
+   assert.equal(statuses.filter(s=>s===200).length,5);
+   assert.equal(statuses.filter(s=>s===429).length,1);
+   assert.equal(maxActive,1);
+   const rejected=await six[statuses.indexOf(429)].json();
+   assert.equal(rejected.code,"concurrency_limit");
+   failTransient=2;
+   const retried=await call("/inherited/universal",q,apiKey);
+   assert.equal(retried.status,200);
+   const body=await retried.json();
+   assert.equal(body.retry_count,2);
+   assert.ok(body.request_id);
+   assert.equal(typeof body.execution_time_ms,"number");
  }finally{globalThis.fetch=original;}
 });

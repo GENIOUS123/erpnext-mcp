@@ -34,7 +34,7 @@ class Frappe:
 
 class Tests(unittest.TestCase):
     def test_allowed(self):
-        for dt in ("Camp Event Details","Sales Order","New Business DocType"):
+        for dt in ("Camp Event Details","Sales Order","Opportunity","Business Unit","Item","Stock Ledger Entry","New Business DocType"):
             f=Frappe(dt);f.run()
             self.assertEqual(f.response["message"]["indexes"],[{"columns":["docstatus","event_date"]}])
             self.assertEqual(len(f.queries),2)
@@ -43,7 +43,7 @@ class Tests(unittest.TestCase):
         with self.assertRaises(PermissionError): f.run()
         self.assertFalse(f.queries)
     def test_protection(self):
-        for dt in ("Bank Account","Server Script","Sales Order`"):
+        for dt in ("Bank Account","Server Script","User","Has Role","User Permission","Role Profile","Access Log","Sales Order`"):
             f=Frappe(dt)
             with self.assertRaises(ValueError): f.run()
             self.assertFalse(f.queries)

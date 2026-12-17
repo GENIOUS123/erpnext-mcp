@@ -3,13 +3,15 @@
 # Only parameterized information_schema SELECTs; no business-row SQL.
 dt = str(frappe.form_dict.get("doctype") or "")
 date_field = str(frappe.form_dict.get("date_field") or "creation")
-equals_fields = str(frappe.form_dict.get("equals_fields") or "").split(",")
+equals_fields = [f for f in str(frappe.form_dict.get("equals_fields") or "").split(",") if f]
 if len(equals_fields) > 4 or any(len(f) > 80 for f in equals_fields):
     frappe.throw("Invalid index prefix")
 if not dt or len(dt) > 80 or not dt[0].isalpha() or not dt.replace(" ", "").replace("_", "").replace("-", "").isalnum():
     frappe.throw("Invalid DocType")
 normalized = dt.lower().replace(" ", "").replace("_", "").replace("-", "")
-for word in ["password", "credential", "secret", "token", "oauth", "session", "auth", "apikey", "privatekey", "accesskey", "script", "webhook", "integrationrequest", "errorlog", "activitylog", "communication", "emailaccount", "emailqueue", "smssettings", "systemsettings", "globaldefaults", "cloudstorage", "backup", "paymentgateway", "sociallogin", "bankaccount", "paymentcard", "creditcard", "debitcard", "contact", "address", "identitydocument", "aadhaar", "aadhar", "adhar", "kyc"]:
+if normalized in ["user", "role", "version", "comment", "file", "doctype"]:
+    frappe.throw("Protected DocType")
+for word in ["password", "credential", "secret", "token", "oauth", "session", "auth", "apikey", "privatekey", "accesskey", "script", "webhook", "integrationrequest", "errorlog", "activitylog", "accesslog", "viewlog", "routehistory", "preparedreport", "scheduledjoblog", "rqjob", "patchlog", "notificationlog", "energypointlog", "communication", "emailaccount", "emailqueue", "smssettings", "systemsettings", "globaldefaults", "cloudstorage", "backup", "paymentgateway", "sociallogin", "bankaccount", "paymentcard", "creditcard", "debitcard", "contact", "address", "identitydocument", "aadhaar", "aadhar", "adhar", "abha", "kyc", "hasrole", "userpermission", "roleprofile", "moduleprofile", "usertype", "usergroup", "dataimport", "dataexport", "customfield", "propertysetter", "connectedapp", "tokencache", "patientmedicalrecord", "clinicalnote", "patienthistory", "vitalsigns", "labtest"]:
     if word in normalized:
         frappe.throw("Protected DocType")
 meta = frappe.get_meta(dt)

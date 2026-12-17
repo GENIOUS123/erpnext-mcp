@@ -51,7 +51,7 @@ test("inheritance is opt-in and denies protected names/fields",()=>{
 
 import {privateField,projectPrivateRecord,sensitiveValue,safeField,safeAgentName} from "./policy.ts";
 test("mandatory privacy policy excludes sensitive fields, labels, options and identity links",()=>{
-  const blocked=["phone","mobile_no","partner_mobile","organiser_mobile","custom_Aadhaar_Number","adhar","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","full_name","date_of_birth","address_line1","remarks","description"];
+  const blocked=["phone","mobile_no","partner_mobile","organiser_mobile","custom_Aadhaar_Number","adhar","abha_id","abha_number","health_id","last_ip","last_login","role_profile_name","bank_account","accountNumber","ifsc_code","PAN","pan_no","custom_pan_number","upi_id","email_id","owner","modified_by","full_name","date_of_birth","address_line1","remarks","description"];
   for(const f of blocked)assert.equal(safeField(f),false,f);
   const metadata={docs:[{name:"Sales Invoice",fields:[
     ...blocked.map(fieldname=>({fieldname,fieldtype:"Data"})),
@@ -65,29 +65,30 @@ test("mandatory privacy policy excludes sensitive fields, labels, options and id
   const fields=metadataFields("Sales Invoice",metadata);
   assert.ok(fields.includes("base_grand_total"));assert.ok(fields.includes("territory"));
   for(const f of [...blocked,"custom_ref","other_ref","party","any_link"])assert.ok(!fields.includes(f),f);
-  for(const dt of ["Bank Account","Contact","Address","KYC Document","Bank_Account"])assert.throws(()=>safeDoctype(dt));
+  for(const dt of ["Bank Account","Contact","Address","KYC Document","Bank_Account","User","Has Role","User Permission","Role Profile","Access Log","Version"])assert.throws(()=>safeDoctype(dt));
   assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["phone"]},["phone"]));
   assert.throws(()=>planInherited({doctype:"Sales Invoice",fields:["name"],equals:[["territory","person@example.test"]]},["name","territory"]));
 });
 test("mandatory output projection masks synthetic identifiers and does not mask normal dates or business totals",()=>{
-  for(const v of ["person@example.test","+91 (000) 000-0000","0000 0000 0000","000000000000000","ABCD0123456","ABCDE0000F","person@upi","PTNT-DEMO-123","MRD-DEMO","০০০০০০০০০০"])assert.equal(sensitiveValue(v),true,v);
+  for(const v of ["person@example.test","+91 (000) 000-0000","0000 0000 0000","12-3456-7890-1234","000000000000000","ABCD0123456","ABCDE0000F","person@upi","PTNT-DEMO-123","MRD-DEMO","০০০০০০০০০০"])assert.equal(sensitiveValue(v),true,v);
   for(const v of ["CMP-12345","2026-12-16","2026-12-16 14:03:00","Nagaon"])assert.equal(sensitiveValue(v),false,v);
   const row={name:"person@example.test",status:"Approved",mobile:"0000000000",custom_reference:"0000 0000 0000",another:1234567890,base_grand_total:12345678,posting_date:"2026-12-16",unknown:{mobile:"0000000000"}};
   assert.deepEqual(projectPrivateRecord("Sales Invoice",Object.keys(row),row),{name:"[REDACTED]",status:"Approved",custom_reference:"[REDACTED]",another:"[REDACTED]",base_grand_total:12345678,posting_date:"2026-12-16"});
-  assert.deepEqual(projectPrivateRecord("Patient",["name","status"],{name:"PTNT-DEMO",status:"Active"}),{name:"PTNT-DEMO",status:"Active"});
-  assert.equal(safeAgentName("Patient","PTNT-DEMO"),true);assert.equal(safeAgentName("Patient","person@example.test"),false);assert.equal(safeDoctype("Patient Appointment"),"Patient Appointment");assert.equal(safeDoctype("Patient Encounter"),"Patient Encounter");
+  assert.deepEqual(projectPrivateRecord("Patient",["name","status"],{name:"PTNT-DEMO",status:"Active"}),{name:"[REDACTED]",status:"Active"});
+  assert.equal(safeAgentName("Patient","PTNT-DEMO"),false);assert.equal(safeAgentName("Patient","person@example.test"),false);assert.equal(safeDoctype("Patient Appointment"),"Patient Appointment");assert.equal(safeDoctype("Patient Encounter"),"Patient Encounter");
   assert.equal(safeAgentName("Sales Invoice","SI-DEMO"),true);
 });
 
-test("explicit patient identity exception preserves permitted fields without allowing other PII",()=>{
- const allowed=["patient_name","patient","patient_id","mrd_id","mrd_no","custom_mrd_number","mrn","uhid"];
- for(const f of allowed)assert.equal(safeField(f),true,f);
- const meta={docs:[{name:"Clinical Procedure",fields:[...allowed.map(fieldname=>({fieldname,fieldtype:fieldname==="patient"?"Link":"Data",...(fieldname==="patient"?{options:"Patient"}:{})})),{fieldname:"patient_number",label:"Mobile Number",fieldtype:"Data"},{fieldname:"patient_no",fieldtype:"Data",options:"Phone"},{fieldname:"mobile",fieldtype:"Data"},{fieldname:"other",fieldtype:"Link",options:"Patient"}]}]};
+test("strict no-PII policy blocks patient identity and sensitive clinical fields across metadata, reads and filters",()=>{
+ const blockedPatient=["patient_name","patient","patient_id","mrd_id","mrd_no","custom_mrd_number","mrn","uhid","ocular_history","systemic_disorder_details","spectacle_rx","diagnosis","chief_complaint","symptoms","blood_group","allergy"];
+ for(const f of blockedPatient)assert.equal(safeField(f),false,f);
+ for(const dt of ["Patient Medical Record","Clinical Note","Vital Signs","Lab Test"])assert.throws(()=>safeDoctype(dt));
+ const meta={docs:[{name:"Clinical Procedure",fields:[...blockedPatient.map(fieldname=>({fieldname,fieldtype:fieldname==="patient"?"Link":"Data",...(fieldname==="patient"?{options:"Patient"}:{})})),{fieldname:"patient_number",label:"Mobile Number",fieldtype:"Data"},{fieldname:"patient_no",fieldtype:"Data",options:"Phone"},{fieldname:"mobile",fieldtype:"Data"},{fieldname:"other",fieldtype:"Link",options:"Patient"},{fieldname:"procedure_template",fieldtype:"Link",options:"Clinical Procedure Template"},{fieldname:"status",fieldtype:"Select"}]}]};
  const fields=metadataFields("Clinical Procedure",meta);
- for(const f of allowed)assert.ok(fields.includes(f),f);
- for(const f of ["patient_number","patient_no","mobile","other"])assert.ok(!fields.includes(f),f);
- assert.deepEqual(projectPrivateRecord("Clinical Procedure",["patient_name","patient","mrd_id","mobile","aadhaar","bank_account"],{patient_name:"Synthetic Patient",patient:"PTNT-DEMO-123",mrd_id:"0000000000",mobile:"0000000000",aadhaar:"000000000000",bank_account:"00000000000000"}),{patient_name:"Synthetic Patient",patient:"PTNT-DEMO-123",mrd_id:"0000000000"});
- assert.deepEqual(projectPrivateRecord("Clinical Procedure",["patient_id","patient_name"],{patient_id:"user@example.test",patient_name:"0000 0000 0000"}),{patient_id:"[REDACTED]",patient_name:"[REDACTED]"});
- assert.deepEqual(planInherited({doctype:"Clinical Procedure",fields:["patient"],equals:[["patient","PTNT-DEMO-123"]]},fields).filters,[["patient","=","PTNT-DEMO-123"]]);
- assert.throws(()=>planInherited({doctype:"Clinical Procedure",fields:["patient"],equals:[["patient","user@example.test"]]},fields));
+ assert.ok(fields.includes("status"));assert.ok(fields.includes("procedure_template"));
+ for(const f of [...blockedPatient,"patient_number","patient_no","mobile","other"])assert.ok(!fields.includes(f),f);
+ assert.deepEqual(projectPrivateRecord("Clinical Procedure",["status","patient_name","patient","mrd_id","ocular_history","spectacle_rx","mobile","aadhaar","bank_account"],{status:"Completed",patient_name:"Synthetic Patient",patient:"PTNT-DEMO-123",mrd_id:"0000000000",ocular_history:"Myopia",spectacle_rx:"-2.00",mobile:"0000000000",aadhaar:"000000000000",bank_account:"00000000000000"}),{status:"Completed"});
+ assert.throws(()=>planInherited({doctype:"Clinical Procedure",fields:["patient"],equals:[["patient","PTNT-DEMO-123"]]},fields));
+ assert.throws(()=>planInherited({doctype:"Clinical Procedure",fields:["status"],equals:[["ocular_history","Myopia"]]},fields));
+ assert.throws(()=>planInherited({doctype:"Clinical Procedure",fields:["status"],equals:[["abha_id","12-3456-7890-1234"]]},fields));
 });
