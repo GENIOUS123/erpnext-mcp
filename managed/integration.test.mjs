@@ -316,7 +316,12 @@ test("V6 preferred universal analytics always plans, joins only permitted busine
   privateGroup=true;assert.equal((await execute(q)).status,403);privateGroup=false;
   overflow=true;assert.equal((await execute(q)).status,403);overflow=false;
   silentCap=true;assert.equal((await execute(q)).status,403);silentCap=false;
-  indexed=false;assert.equal((await execute(q)).status,200);tableRows=100001;assert.equal((await execute(q)).status,403);tableRows=90000;assert.equal((await execute({...q,date_from:"2026-10-01"})).status,403);indexed=true;
+  indexed=false;assert.equal((await execute(q)).status,200);tableRows=100001;assert.equal((await execute(q)).status,403);tableRows=90000;assert.equal((await execute({...q,date_from:"2026-10-01"})).status,403);
+  const partitioned=await execute({...q,joins:[],date_from:"2026-10-01"});assert.equal(partitioned.status,200);
+  const partitionResult=await partitioned.json();assert.equal(partitionResult.complete,true);
+  assert.deepEqual(partitionResult.plan.date_partitions,[{date_from:"2026-10-01",date_to_exclusive:"2026-11-01"},{date_from:"2026-11-01",date_to_exclusive:"2026-12-02"},{date_from:"2026-12-02",date_to_exclusive:"2026-12-16"}]);
+  assert.deepEqual(partitionResult.groups,[{territory:"Unit A",total:300.75},{territory:"Unit B",total:750}]);
+  const long=await execute({...q,joins:[],date_from:"2025-12-01"});assert.equal(long.status,403);const recoveryPlan=await long.json();assert.equal(recoveryPlan.partition_requests_are_not_retries,true);assert.equal(recoveryPlan.date_windows[0].date_from,"2025-12-01");assert.equal(recoveryPlan.date_windows.at(-1).date_to_exclusive,q.date_to_exclusive);assert.ok(recoveryPlan.date_windows.every((w,i,arr)=>!i||arr[i-1].date_to_exclusive===w.date_from));indexed=true;
   // Real MCP discovery and automatic execution, not just Durable Object paths.
   const rpc=async(method,params)=>{const r=await worker.fetch(new Request(origin+"/managed/mcp",{method:"POST",headers:{Authorization:"Bearer "+apiKey,Accept:"application/json, text/event-stream","Content-Type":"application/json","MCP-Protocol-Version":"2025-03-26"},body:JSON.stringify({jsonrpc:"2.0",id:1,method,params})}),env);const raw=await r.text();assert.equal(r.status,200,raw);return JSON.parse(r.headers.get("content-type")?.includes("text/event-stream")?raw.split("\n").find(l=>l.startsWith("data:")).slice(5):raw);};
   const initialized=await rpc("initialize",{protocolVersion:"2025-03-26",capabilities:{},clientInfo:{name:"synthetic-analytics",version:"1.0"}});
@@ -381,7 +386,8 @@ test("V7 dynamic camp and order MIS, distinct fields, calendar windows, bounded 
    assert.equal((await call("/inherited/series",{...trend,date_from:"2025-01-01"},apiKey)).status,403);
    denied=true;assert.equal((await call("/inherited/universal",order,apiKey)).status,403);denied=false;
    delete env.MANAGED_V7_ENABLED;
-   assert.equal((await call("/inherited/universal",order,apiKey)).status,200);
+   const legacyConcurrent=await Promise.all([call("/inherited/universal",order,apiKey),call("/inherited/universal",order,apiKey)]);
+   assert.deepEqual(legacyConcurrent.map(r=>r.status),[200,200]);assert.equal(maxActive,1);
    assert.equal((await call("/inherited/series",trend,apiKey)).status,403);
    assert.equal((await call("/inherited/aggregate",distinct,apiKey)).status,400);
  }finally{globalThis.fetch=original;}
