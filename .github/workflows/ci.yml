@@ -22,3 +22,14 @@ jobs:
         run: npm run check
       - name: Validate Wrangler
         run: npx wrangler deploy --dry-run --outdir /tmp/erpnext-mcp-build
+
+      - name: Typecheck managed Worker separately
+        run: npx tsc --noEmit --target ES2022 --module ESNext --moduleResolution Bundler --types @cloudflare/workers-types --lib ES2022,DOM --strict --skipLibCheck managed/*.ts
+      - name: Managed privacy and personal OAuth regressions
+        run: node --experimental-transform-types --test managed/test.mjs tests/*.test.mjs
+      - name: Managed MCP integration tests
+        run: |
+          npx esbuild managed/index.ts --bundle --platform=node --format=esm --packages=external --outfile=managed/.integration-bundle.mjs
+          node --test managed/integration.test.mjs
+      - name: Dynamic profile synthetic tests
+        run: python3 managed/profile_test.py
